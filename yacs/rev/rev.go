@@ -6,8 +6,8 @@ type Rev[T comparable] struct {
 	oldValues    []T
 }
 
-func New[T comparable](sc Trail, init T) *Rev[T] {
-	return &Rev[T]{
+func New[T comparable](sc Trail, init T) Rev[T] {
+	return Rev[T]{
 		sc:           sc,
 		currentValue: init,
 		oldValues:    []T{},

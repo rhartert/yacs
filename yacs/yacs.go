@@ -1,7 +1,9 @@
 package yacs
 
 import (
+	"github.com/rhartert/queues"
 	"github.com/rhartert/yacs/yacs/core"
+	"github.com/rhartert/yacs/yacs/core/rev"
 	"github.com/rhartert/yacs/yacs/search"
 )
 
@@ -13,10 +15,18 @@ type Solver struct {
 }
 
 func NewSover() *Solver {
-	return &Solver{
-		core: &core.Core{},
-		dfs:  &search.DFSearch{},
+	s := &Solver{
+		core: &core.Core{
+			PropagQueue: queues.New[core.Constraint](),
+			Trail:       &rev.Trail{},
+		},
 	}
+
+	s.dfs = &search.DFSearch{
+		State: s.core,
+	}
+
+	return s
 }
 
 func (s *Solver) IntVar(min int, max int) core.IntVar {
@@ -27,6 +37,10 @@ func (s *Solver) IntVar(min int, max int) core.IntVar {
 
 func (s *Solver) Add(c core.Constraint) bool {
 	return s.core.AddConstraint(c)
+}
+
+func (s *Solver) OnSolution(action func()) {
+	s.dfs.AddSolutionAction(action)
 }
 
 func (s *Solver) Solve() {

@@ -4,7 +4,7 @@ import (
 	"math"
 
 	"github.com/rhartert/yacs/yacs/core"
-	"github.com/rhartert/yacs/yacs/rev"
+	"github.com/rhartert/yacs/yacs/core/rev"
 )
 
 type BinaryVarVal struct {
@@ -13,19 +13,16 @@ type BinaryVarVal struct {
 	valFn func(int) int
 
 	unassigned   []int
-	nUnassignedT rev.Rev[int]
-
-	buf []Decision
+	nUnassignedR rev.R[int]
 }
 
-func NewBinary(trail rev.Trail, vars []core.IntVar, varFn func(int) int, valFn func(int) int) *BinaryVarVal {
+func NewBinary(trail *rev.Trail, vars []core.IntVar, varFn func(int) int, valFn func(int) int) *BinaryVarVal {
 	bvv := &BinaryVarVal{
 		vars:         make([]core.IntVar, len(vars)),
 		unassigned:   make([]int, len(vars)),
-		nUnassignedT: rev.New(trail, len(vars)),
+		nUnassignedR: rev.NewR(trail, len(vars)),
 		varFn:        varFn,
 		valFn:        valFn,
-		buf:          make([]Decision, 2),
 	}
 
 	for i, v := range vars {
@@ -58,16 +55,17 @@ func (bvv *BinaryVarVal) NextDecisions() []Decision {
 
 	x := bvv.vars[varID]
 	v := bvv.valFn(varID)
-	bvv.buf[0] = &decision{x, v, true}
-	bvv.buf[1] = &decision{x, v, false}
 
-	return bvv.buf
+	return []Decision{
+		&decision{x, v, true},
+		&decision{x, v, false},
+	}
 }
 
 func (bvv *BinaryVarVal) selectVar() int {
 	minID := -1
 	minCost := math.MaxInt
-	nUnassigned := bvv.nUnassignedT.Value()
+	nUnassigned := bvv.nUnassignedR.Value()
 
 	for i := nUnassigned - 1; i >= 0; i-- {
 		varID := bvv.unassigned[i]
@@ -87,6 +85,6 @@ func (bvv *BinaryVarVal) selectVar() int {
 		minCost = cost
 	}
 
-	bvv.nUnassignedT.Set(nUnassigned)
+	bvv.nUnassignedR.Set(nUnassigned)
 	return minID
 }

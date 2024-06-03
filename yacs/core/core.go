@@ -2,70 +2,75 @@ package core
 
 import (
 	"github.com/rhartert/queues"
-	"github.com/rhartert/yacs/yacs/rev"
+	"github.com/rhartert/yacs/yacs/core/rev"
 )
 
 type Core struct {
-	PropagQueue queues.Queue[Constraint]
-	Trail       rev.Trail
+	PropagQueue *queues.Queue[Constraint]
+	Trail       *rev.Trail
 
 	// Indicate that the problem cannot be solved.
-	isFeasable bool
-
-	// Propagation queue for constraints.
-	propagQueue queues.Queue[Constraint]
+	inConflictR rev.R[bool]
 
 	Objective Objective
 
-	variables   []IntVar
 	constraints []Constraint
 }
 
 func (core *Core) AddConstraint(c Constraint) bool {
 	core.constraints = append(core.constraints, c)
-	return c.Init()
+	ok := c.Init()
+	if !ok {
+		core.inConflictR.Set(true)
+	}
+	return ok
 }
 
 func (c *Core) NewLevel() {
-	c.Trail.NewState()
+	c.Trail.NewLevel()
 }
 
 func (c *Core) UndoLevel() {
-	c.Trail.UndoState()
+	c.Trail.UndoLevel()
+}
+
+func (c *Core) UndoAll() {
+	c.Trail.UndoAll()
 }
 
 func (core *Core) Enqueue(c Constraint) {
 	if !c.IsEnqueued() {
-		core.propagQueue.Enqueue(c)
+		core.PropagQueue.Enqueue(c)
 		c.MarkEnqueued()
 	}
 }
 
 func (core *Core) Propagate() bool {
-	if !core.isFeasable {
+	if core.inConflictR.Value() {
 		return false
 	}
 
-	conflict := false
-	for !core.propagQueue.IsEmpty() && !conflict {
-		c := core.propagQueue.Dequeue()
+	ok := true
+	for !core.PropagQueue.IsEmpty() && ok {
+		c := core.PropagQueue.Dequeue()
 
 		// Allow the constraint to re-enqueue itself if it is idempotent.
 		if !c.IsIdempotent() {
 			c.MarkDequeued()
 		}
 
-		conflict = c.Propagate()
+		ok = c.Propagate()
 		c.MarkDequeued()
 	}
 
 	// Empty the queue. This only does something if a conflict was found.
-	for !core.propagQueue.IsEmpty() {
-		c := core.propagQueue.Dequeue()
+	for !core.PropagQueue.IsEmpty() {
+		c := core.PropagQueue.Dequeue()
 		c.MarkDequeued()
 	}
 
-	return conflict
+	core.inConflictR.Set(!ok)
+	return ok
 }
 
 type Objective struct {

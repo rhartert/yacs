@@ -7,10 +7,23 @@ type LowerEqual struct {
 	lhs    core.IntVar
 	rhs    core.IntVar
 	offset int
+
+	baseConstraint
 }
 
-func (leq *LowerEqual) Init() bool {
-	return leq.Propagate()
+func NewLowerEqual(lhs, rhs core.IntVar, offset int) *LowerEqual {
+	return &LowerEqual{
+		lhs:    lhs,
+		rhs:    rhs,
+		offset: offset,
+	}
+}
+
+func (c *LowerEqual) Init() bool {
+	c.idempotent = true
+	c.lhs.Watch(c)
+	c.rhs.Watch(c)
+	return c.Propagate()
 }
 
 func (leq *LowerEqual) Propagate() bool {

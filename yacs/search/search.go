@@ -11,57 +11,87 @@ type Heuristic interface {
 type State interface {
 	NewLevel()
 	UndoLevel()
+	UndoAll()
 	Propagate() bool
 }
 
 type DFSearch struct {
-	state     State
-	decisions []Decision
+	State       State
+	decisions   [][]Decision
+	solutionFns []func()
 }
 
 func (dfs *DFSearch) pushDecisions(h Heuristic) bool {
 	ds := h.NextDecisions()
-	for i := len(ds) - 1; i >= 0; i-- {
-		dfs.decisions = append(dfs.decisions, ds[i])
+	if len(ds) == 0 {
+		return false
 	}
-	return len(ds) != 0
+	dfs.decisions = append(dfs.decisions, ds)
+	return true
 }
 
-func (dfs *DFSearch) Search(h Heuristic) {
+func (dfs *DFSearch) solutionActions() {
+	for _, a := range dfs.solutionFns {
+		a()
+	}
+}
 
-	if !dfs.state.Propagate() {
-		// No solution at root
+func (dfs *DFSearch) AddSolutionAction(action func()) {
+	dfs.solutionFns = append(dfs.solutionFns, action)
+}
+
+type Stats struct {
+	Nodes     int
+	Conflicts int
+	Solutions int
+}
+
+func (dfs *DFSearch) Search(h Heuristic) (stats Stats) {
+
+	if !dfs.State.Propagate() { // root is a failed node
+		stats.Conflicts++
 		return
 	}
 
-	// Get first decisions
-	if !dfs.pushDecisions(h) {
-		// The root is a leaf.
+	if !dfs.pushDecisions(h) { // no child node
+		stats.Solutions++
+		dfs.solutionActions()
 		return
 	}
 
 	for len(dfs.decisions) != 0 {
 		// Get next decision to apply.
-		d := dfs.decisions[len(dfs.decisions)-1]
-		dfs.decisions = dfs.decisions[:len(dfs.decisions)-1]
+		ds := dfs.decisions[len(dfs.decisions)-1]
 
-		// Save the current state before applying the decision.
-		dfs.state.NewLevel()
-
-		if !d.Apply() || !dfs.state.Propagate() {
-			// Failed node.
-			dfs.state.UndoLevel()
+		if len(ds) == 0 {
+			dfs.decisions = dfs.decisions[:len(dfs.decisions)-1]
+			dfs.State.UndoLevel()
 			continue
 		}
 
-		if !dfs.pushDecisions(h) {
-			// Solution found.
-			dfs.state.UndoLevel()
+		d := ds[0]
+		dfs.decisions[len(dfs.decisions)-1] = ds[1:]
+
+		// Save the current state before applying the decision.
+		dfs.State.NewLevel()
+		stats.Nodes++
+
+		if !d.Apply() || !dfs.State.Propagate() { // failed node
+			stats.Conflicts++
+			dfs.State.UndoLevel()
+			continue
+		}
+
+		if !dfs.pushDecisions(h) { // no child node
+			stats.Solutions++
+			dfs.solutionActions()
+			dfs.State.UndoLevel()
 			continue
 		}
 	}
 
-	// Clear
-	// clear trail
-	// clear decisions
+	dfs.State.UndoAll()
+	dfs.decisions = dfs.decisions[:0]
+
+	return
 }

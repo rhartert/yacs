@@ -8,13 +8,13 @@ import (
 )
 
 type AllDiffFC struct {
-	unassigned []core.IntVar
+	unassigned []core.VarIntSet
 	sizeR      rev.R[int]
 
 	baseConstraint
 }
 
-func AllDiff(trail *rev.Trail, xs []core.IntVar) core.Constraint {
+func AllDiff(trail *rev.Trail, xs []core.VarIntSet) core.Constraint {
 	return &AllDiffFC{
 		unassigned: slices.Clone(xs),
 		sizeR:      rev.NewR(trail, len(xs)),

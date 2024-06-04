@@ -1,2 +1,8 @@
+github.com/google/go-cmp v0.6.0 h1:ofyhxvXcZhMsU5ulbFiLKl/XBFqE1GSq7atu8tAmTRI=
+github.com/google/go-cmp v0.6.0/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=
+github.com/rhartert/gofzn v0.0.1 h1:RVzzczgyvmmfJaOP+h6ZUzMwbYkJeOgbKpRFCgt0YaE=
+github.com/rhartert/gofzn v0.0.1/go.mod h1:As3RMhRP1eyl6QpCQi2L33qMF3RyMdIUBIycUuUr7Lo=
+github.com/rhartert/ptr v0.0.0 h1:LyT2Ymca54rp75qdr8SlpWJTiyxLTRBrKWy+SpMv+60=
+github.com/rhartert/ptr v0.0.0/go.mod h1:CEjXSYvSR23gkQu080yJ+mih+jxw5u65MY6BT28XXfw=
 github.com/rhartert/queues v0.0.0-20240531072523-158f373dcec6 h1:C593EPEhy2yswWGYETn+ZtshlgmhaQpYeaZVdrNGZSg=
 github.com/rhartert/queues v0.0.0-20240531072523-158f373dcec6/go.mod h1:rjItyejXVzc07jM7GEnj20pcN/qRy6wyahRXaNzeAK0=

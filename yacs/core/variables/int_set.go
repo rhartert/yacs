@@ -1,30 +1,16 @@
-package core
+package variables
 
 import (
 	"fmt"
 	"slices"
 	"strings"
 
+	"github.com/rhartert/yacs/yacs/core"
 	"github.com/rhartert/yacs/yacs/core/rev"
 )
 
-type IntVar interface {
-	IsAssigned() bool
-	Min() int
-	Max() int
-	Size() int
-	UpdateMin(v int) bool
-	UpdateMax(v int) bool
-	Assign(v int) bool
-	Remove(v int) bool
-	Contains(v int) bool
-	WatchAssign(c Constraint)
-	WatchBounds(c Constraint)
-	WatchChange(c Constraint)
-}
-
 type intVarSet struct {
-	core           *Core
+	core           *core.Core
 	values         []int
 	positions      []int
 	sizeR          rev.R[int]
@@ -32,24 +18,24 @@ type intVarSet struct {
 	initMax        int
 	minR           rev.R[int]
 	maxR           rev.R[int]
-	watchersAssign []Constraint
-	watchersBounds []Constraint
-	watchersChange []Constraint
+	watchersAssign []core.Constraint
+	watchersBounds []core.Constraint
+	watchersChange []core.Constraint
 }
 
-func NewIntVar(core *Core, min int, max int) IntVar {
+func NewIntVarSet(c *core.Core, min int, max int) core.VarIntSet {
 	x := &intVarSet{
-		core:           core,
+		core:           c,
 		values:         make([]int, max-min+1),
 		positions:      make([]int, max-min+1),
-		sizeR:          rev.NewR(core.Trail, max-min+1),
+		sizeR:          rev.NewR(c.Trail, max-min+1),
 		initMin:        min,
 		initMax:        max,
-		minR:           rev.NewR(core.Trail, min),
-		maxR:           rev.NewR(core.Trail, max),
-		watchersAssign: make([]Constraint, 0, 8),
-		watchersBounds: make([]Constraint, 0, 8),
-		watchersChange: make([]Constraint, 0, 8),
+		minR:           rev.NewR(c.Trail, min),
+		maxR:           rev.NewR(c.Trail, max),
+		watchersAssign: make([]core.Constraint, 0, 8),
+		watchersBounds: make([]core.Constraint, 0, 8),
+		watchersChange: make([]core.Constraint, 0, 8),
 	}
 
 	for i := range len(x.values) {
@@ -58,6 +44,46 @@ func NewIntVar(core *Core, min int, max int) IntVar {
 	}
 
 	return x
+}
+
+func NewIntVarSetFromValues(c *core.Core, domain []int) core.VarIntSet {
+	min := slices.Min(domain)
+	max := slices.Max(domain)
+
+	values := make([]int, max-min+1)
+	positions := make([]int, max-min+1)
+
+	for i := range values {
+		values[i] = i + min
+		positions[i] = i
+	}
+
+	size := 0
+	for _, v1 := range domain {
+		i1 := v1 - min
+		p1 := positions[i1]
+		v2 := values[size] // p2 = size
+		i2 := v2 - min
+		positions[i1] = size
+		positions[i2] = p1
+		values[size] = v1
+		values[p1] = v2
+		size++
+	}
+
+	return &intVarSet{
+		core:           c,
+		values:         values,
+		positions:      positions,
+		sizeR:          rev.NewR(c.Trail, size),
+		initMin:        min,
+		initMax:        max,
+		minR:           rev.NewR(c.Trail, min),
+		maxR:           rev.NewR(c.Trail, max),
+		watchersAssign: make([]core.Constraint, 0, 8),
+		watchersBounds: make([]core.Constraint, 0, 8),
+		watchersChange: make([]core.Constraint, 0, 8),
+	}
 }
 
 func (x *intVarSet) Size() int {
@@ -165,15 +191,15 @@ func (x *intVarSet) Remove(v int) bool {
 	return true
 }
 
-func (x *intVarSet) WatchAssign(c Constraint) {
+func (x *intVarSet) WatchAssign(c core.Constraint) {
 	x.watchersAssign = append(x.watchersAssign, c)
 }
 
-func (x *intVarSet) WatchBounds(c Constraint) {
+func (x *intVarSet) WatchBounds(c core.Constraint) {
 	x.watchersBounds = append(x.watchersBounds, c)
 }
 
-func (x *intVarSet) WatchChange(c Constraint) {
+func (x *intVarSet) WatchRemove(c core.Constraint) {
 	x.watchersChange = append(x.watchersChange, c)
 }
 

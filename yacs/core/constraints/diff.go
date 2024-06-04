@@ -5,19 +5,19 @@ import (
 )
 
 type DiffVar struct {
-	x, y core.IntVar
+	x, y core.VarIntSet
 
 	baseConstraint
 }
 
-func NewDiffVar(x, y core.IntVar) core.Constraint {
+func NewDiffVar(x, y core.VarIntSet) core.Constraint {
 	return &DiffVar{x: x, y: y}
 }
 
 func (c *DiffVar) Init() bool {
 	c.idempotent = true
-	c.x.WatchChange(c)
-	c.y.WatchChange(c)
+	c.x.WatchAssign(c)
+	c.y.WatchAssign(c)
 	return c.Propagate()
 }
 
@@ -32,7 +32,7 @@ func (c *DiffVar) Propagate() bool {
 }
 
 type DiffVal struct {
-	x core.IntVar
+	x core.VarIntRange
 	v int
 
 	baseConstraint
@@ -40,7 +40,7 @@ type DiffVal struct {
 
 func (c *DiffVal) Init() bool {
 	c.idempotent = true
-	c.x.WatchChange(c)
+	c.x.WatchBounds(c)
 	return c.Propagate()
 }
 

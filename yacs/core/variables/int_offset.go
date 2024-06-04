@@ -1,15 +1,17 @@
-package core
+package variables
 
 import (
 	"fmt"
+
+	"github.com/rhartert/yacs/yacs/core"
 )
 
 type IntVarOffsetView struct {
-	ref    IntVar
+	ref    core.VarIntSet
 	offset int
 }
 
-func Offset(x IntVar, offset int) IntVar {
+func Offset(x core.VarIntSet, offset int) core.VarIntSet {
 	return &IntVarOffsetView{
 		ref:    x,
 		offset: offset,
@@ -44,16 +46,16 @@ func (x *IntVarOffsetView) Remove(v int) bool {
 	return x.ref.Remove(v - x.offset)
 }
 
-func (x *IntVarOffsetView) WatchAssign(c Constraint) {
+func (x *IntVarOffsetView) WatchAssign(c core.Constraint) {
 	x.ref.WatchAssign(c)
 }
 
-func (x *IntVarOffsetView) WatchBounds(c Constraint) {
+func (x *IntVarOffsetView) WatchBounds(c core.Constraint) {
 	x.ref.WatchBounds(c)
 }
 
-func (x *IntVarOffsetView) WatchChange(c Constraint) {
-	x.ref.WatchChange(c)
+func (x *IntVarOffsetView) WatchRemove(c core.Constraint) {
+	x.ref.WatchRemove(c)
 }
 
 func (x *IntVarOffsetView) UpdateMin(v int) bool {

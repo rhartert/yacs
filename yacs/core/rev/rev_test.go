@@ -7,7 +7,7 @@ import (
 
 type change func()
 
-func (c change) Undo() {
+func (c change) Reverse() {
 	c()
 }
 

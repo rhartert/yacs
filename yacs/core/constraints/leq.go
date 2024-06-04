@@ -21,8 +21,8 @@ func NewLowerEqual(lhs, rhs core.IntVar, offset int) *LowerEqual {
 
 func (c *LowerEqual) Init() bool {
 	c.idempotent = true
-	c.lhs.Watch(c)
-	c.rhs.Watch(c)
+	c.lhs.WatchBounds(c)
+	c.rhs.WatchBounds(c)
 	return c.Propagate()
 }
 

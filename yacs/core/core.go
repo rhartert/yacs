@@ -17,6 +17,14 @@ type Core struct {
 	constraints []Constraint
 }
 
+func NewState(trail *rev.Trail) *Core {
+	return &Core{
+		PropagQueue: queues.NewWithCapa[Constraint](16),
+		Trail:       trail,
+		inConflictR: rev.NewR(trail, false),
+	}
+}
+
 func (core *Core) AddConstraint(c Constraint) bool {
 	core.constraints = append(core.constraints, c)
 	ok := c.Init()

@@ -6,17 +6,6 @@ import (
 	"github.com/rhartert/yacs/yacs/core/rev"
 )
 
-type IntVar interface {
-	IsAssigned() bool
-	Min() int
-	Max() int
-	Size() int
-	UpdateMin(v int) bool
-	UpdateMax(v int) bool
-	Assign(v int) bool
-	Watch(c Constraint)
-}
-
 type intVar struct {
 	core     *Core
 	initMin  int
@@ -26,7 +15,7 @@ type intVar struct {
 	watchers []Constraint
 }
 
-func NewIntVar(core *Core, min int, max int) IntVar {
+func NewIntVarOld(core *Core, min int, max int) *intVar {
 	return &intVar{
 		core:     core,
 		initMin:  min,

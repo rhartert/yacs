@@ -8,22 +8,36 @@ import (
 	"github.com/rhartert/yacs/yacs/core/rev"
 )
 
-type intVarSet struct {
-	core      *Core
-	values    []int
-	positions []int
-	sizeR     rev.R[int]
-	initMin   int
-	initMax   int
-	minR      rev.R[int]
-	maxR      rev.R[int]
+type IntVar interface {
+	IsAssigned() bool
+	Min() int
+	Max() int
+	Size() int
+	UpdateMin(v int) bool
+	UpdateMax(v int) bool
+	Assign(v int) bool
+	Remove(v int) bool
+	Contains(v int) bool
+	WatchAssign(c Constraint)
+	WatchBounds(c Constraint)
+	WatchChange(c Constraint)
+}
 
+type intVarSet struct {
+	core           *Core
+	values         []int
+	positions      []int
+	sizeR          rev.R[int]
+	initMin        int
+	initMax        int
+	minR           rev.R[int]
+	maxR           rev.R[int]
 	watchersAssign []Constraint
 	watchersBounds []Constraint
 	watchersChange []Constraint
 }
 
-func newIntVarSet(core *Core, min int, max int) *intVarSet {
+func NewIntVar(core *Core, min int, max int) IntVar {
 	x := &intVarSet{
 		core:           core,
 		values:         make([]int, max-min+1),
@@ -100,14 +114,14 @@ func (x *intVarSet) Remove(v int) bool {
 	min := x.minR.Value()
 	max := x.maxR.Value()
 
-	if v < min || max < v {
-		return false
+	if v < min || max < v { // never was in the domain
+		return true
 	}
 
 	size := x.sizeR.Value()
 	p := x.positions[v-x.initMin]
-	if p >= size {
-		return false
+	if p >= size { // already removed
+		return true
 	}
 
 	if size == 1 {
@@ -132,18 +146,18 @@ func (x *intVarSet) Remove(v int) bool {
 
 	switch v {
 	case min:
-		i := min - x.initMin
+		i := min - x.initMin + 1
 		for x.positions[i] >= size {
 			i++
 		}
 		x.minR.Set(i + x.initMin)
 		x.enqueueBounds()
 	case max:
-		i := max - x.initMin
+		i := max - x.initMin - 1
 		for x.positions[i] >= size {
 			i--
 		}
-		x.minR.Set(i + x.initMin)
+		x.maxR.Set(i + x.initMin)
 		x.enqueueBounds()
 	}
 
@@ -245,7 +259,7 @@ func (x *intVarSet) UpdateMax(v int) bool {
 		i--
 	}
 
-	// Find new min.
+	// Find new max.
 	for size <= x.positions[i] {
 		i--
 	}

@@ -1,8 +1,10 @@
+// Package rev contains the implementation of a trail and a generic reversible
+// type R.
 package rev
 
-// Change is the interface that represent an undoable state change.
+// Change is the interface that represents a reversible state change.
 type Change interface {
-	Undo()
+	Reverse()
 }
 
 type Trail struct {
@@ -48,7 +50,7 @@ func (tr *Trail) UndoAll() {
 
 func (tr *Trail) undoUntil(size int) {
 	for len(tr.changes) > size {
-		tr.changes[len(tr.changes)-1].Undo()
+		tr.changes[len(tr.changes)-1].Reverse()
 		tr.changes = tr.changes[:len(tr.changes)-1]
 	}
 }
@@ -82,7 +84,7 @@ func (r *R[T]) Set(v T) {
 // rChange wraps reversible R to privately implement the Change interface.
 type rChange[T comparable] R[T]
 
-func (r *rChange[T]) Undo() {
+func (r *rChange[T]) Reverse() {
 	r.current = r.olds[len(r.olds)-1]
 	r.olds = r.olds[:len(r.olds)-1]
 }

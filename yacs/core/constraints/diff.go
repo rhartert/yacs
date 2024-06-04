@@ -16,8 +16,8 @@ func NewDiffVar(x, y core.IntVar) core.Constraint {
 
 func (c *DiffVar) Init() bool {
 	c.idempotent = true
-	c.x.Watch(c)
-	c.y.Watch(c)
+	c.x.WatchChange(c)
+	c.y.WatchChange(c)
 	return c.Propagate()
 }
 
@@ -40,7 +40,7 @@ type DiffVal struct {
 
 func (c *DiffVal) Init() bool {
 	c.idempotent = true
-	c.x.Watch(c)
+	c.x.WatchChange(c)
 	return c.Propagate()
 }
 

@@ -4,14 +4,14 @@ import "github.com/rhartert/yacs/yacs/core"
 
 // LowerEqual: lhs <= rhs + offset
 type LowerEqual struct {
-	lhs    core.IntVar
-	rhs    core.IntVar
+	lhs    core.VarIntRange
+	rhs    core.VarIntRange
 	offset int
 
 	baseConstraint
 }
 
-func NewLowerEqual(lhs, rhs core.IntVar, offset int) *LowerEqual {
+func NewLowerEqual(lhs, rhs core.VarIntRange, offset int) *LowerEqual {
 	return &LowerEqual{
 		lhs:    lhs,
 		rhs:    rhs,

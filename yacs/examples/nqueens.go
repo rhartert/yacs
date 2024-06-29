@@ -5,7 +5,6 @@ import (
 	"log"
 	"os"
 	"runtime/pprof"
-	"strings"
 	"time"
 
 	"github.com/rhartert/yacs/yacs"
@@ -15,7 +14,7 @@ import (
 
 func main() {
 
-	n := 8
+	n := 14
 
 	s := yacs.NewSover()
 
@@ -36,18 +35,18 @@ func main() {
 	nSols := 0
 	s.OnSolution(func() {
 		nSols++
-		for r := range n {
-			sb := strings.Builder{}
-			for c := range n {
-				if columns[c].Min() == r {
-					sb.WriteString("X ")
-				} else {
-					sb.WriteString(". ")
-				}
-			}
-			fmt.Println(sb.String())
-		}
-		fmt.Println()
+		// for r := range n {
+		// 	sb := strings.Builder{}
+		// 	for c := range n {
+		// 		if columns[c].Min() == r {
+		// 			sb.WriteString("X ")
+		// 		} else {
+		// 			sb.WriteString(". ")
+		// 		}
+		// 	}
+		// 	fmt.Println(sb.String())
+		// }
+		// fmt.Println()
 	})
 
 	f, err := os.Create("cpuprof")

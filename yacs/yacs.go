@@ -1,8 +1,10 @@
 package yacs
 
 import (
+	"math"
+
+	"github.com/rhartert/yacs/yacs/constraints"
 	"github.com/rhartert/yacs/yacs/core"
-	"github.com/rhartert/yacs/yacs/core/constraints"
 	"github.com/rhartert/yacs/yacs/core/rev"
 	"github.com/rhartert/yacs/yacs/core/variables"
 	"github.com/rhartert/yacs/yacs/search"
@@ -55,6 +57,28 @@ func (s *Solver) OnSolution(action func()) {
 
 func (s *Solver) AllDiff(xs []core.VarIntSet) {
 	c := constraints.AllDiff(s.core.Trail, xs)
+	s.core.AddConstraint(c)
+}
+
+func (s *Solver) SumWithTotal(terms []core.VarIntRange, total core.VarIntRange) {
+	c := constraints.NewSumBC(s.Trail, terms, total)
+	s.core.AddConstraint(c)
+}
+
+func (s *Solver) Sum(terms []core.VarIntRange) core.VarIntRange {
+	minVal := math.MaxInt
+	maxVal := math.MinInt
+	for _, x := range terms {
+		minVal = min(minVal, x.Min())
+		maxVal = max(maxVal, x.Max())
+	}
+	total := variables.NewIntVarRange(s.core, minVal, maxVal)
+	s.SumWithTotal(terms, total)
+	return total
+}
+
+func (s *Solver) LowerEqual(lhs core.VarIntRange, rhs core.VarIntRange) {
+	c := constraints.NewLowerEqual(lhs, rhs)
 	s.core.AddConstraint(c)
 }
 

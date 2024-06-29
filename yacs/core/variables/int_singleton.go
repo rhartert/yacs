@@ -55,6 +55,14 @@ func (x *intSingletonVar) Assign(v int) bool {
 	return *x == intSingletonVar(v)
 }
 
+func (x *intSingletonVar) AssignTrue() bool {
+	return x.Assign(1)
+}
+
+func (x *intSingletonVar) AssignFalse() bool {
+	return x.Assign(0)
+}
+
 func (x *intSingletonVar) Remove(v int) bool {
 	return *x != intSingletonVar(v)
 }

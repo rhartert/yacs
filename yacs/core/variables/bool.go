@@ -94,6 +94,14 @@ func (x *boolVar) Assign(v int) bool {
 	}
 }
 
+func (x *boolVar) AssignTrue() bool {
+	return x.Assign(1)
+}
+
+func (x *boolVar) AssignFalse() bool {
+	return x.Assign(0)
+}
+
 func (x *boolVar) Remove(v int) bool {
 	if v < 0 || 1 < v {
 		return true

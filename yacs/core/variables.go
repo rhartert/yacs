@@ -8,6 +8,8 @@ const (
 type VarBool interface {
 	IsTrue() bool
 	IsFalse() bool
+	AssignTrue() bool
+	AssignFalse() bool
 
 	VarIntSet
 }

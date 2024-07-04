@@ -9,6 +9,8 @@ import (
 type IntVarOffsetView struct {
 	ref    core.VarIntSet
 	offset int
+
+	deltaBuffer []int
 }
 
 func Offset(x core.VarIntSet, offset int) core.VarIntSet {
@@ -36,6 +38,13 @@ func (x *IntVarOffsetView) Min() int {
 
 func (x *IntVarOffsetView) Max() int {
 	return x.ref.Max() + x.offset
+}
+
+func (x *IntVarOffsetView) Delta(oldSize int, outDelta *[]int) {
+	x.ref.Delta(oldSize, outDelta)
+	for i, v := range *outDelta {
+		(*outDelta)[i] = v + x.offset
+	}
 }
 
 func (x *IntVarOffsetView) Assign(v int) bool {

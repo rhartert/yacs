@@ -109,6 +109,18 @@ func (x *intVarSet) Max() int {
 	return x.maxR.Value()
 }
 
+func (x *intVarSet) Delta(oldSize int, outDelta *[]int) {
+	size := x.sizeR.Value()
+	if oldSize <= size {
+		return
+	}
+	delta := (*outDelta)[:0]
+	for _, v := range x.values[size:oldSize] {
+		delta = append(delta, v)
+	}
+	*outDelta = delta
+}
+
 func (x *intVarSet) Assign(v int) bool {
 	if v < x.initMin || x.initMax < v {
 		return false

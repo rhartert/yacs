@@ -74,6 +74,19 @@ func (x *boolVar) Max() int {
 	}
 }
 
+func (x *boolVar) Delta(oldSize int, outDelta *[]int) {
+	if oldSize <= 1 {
+		return
+	}
+	(*outDelta) = (*outDelta)[:0]
+	switch x.domain.Value() {
+	case boolDomainFalse:
+		(*outDelta) = append((*outDelta), 0)
+	case boolDomainTrue:
+		(*outDelta) = append((*outDelta), 1)
+	}
+}
+
 func (x *boolVar) Assign(v int) bool {
 	if v < 0 || 1 < v {
 		return false

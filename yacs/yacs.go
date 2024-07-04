@@ -60,6 +60,11 @@ func (s *Solver) AllDiff(xs []core.VarIntSet) {
 	s.core.AddConstraint(c)
 }
 
+func (s *Solver) Table(xs []core.VarIntSet, table [][]int) {
+	c := constraints.NewCTable(s.core.Trail, xs, table)
+	s.core.AddConstraint(c)
+}
+
 func (s *Solver) SumWithTotal(terms []core.VarIntRange, total core.VarIntRange) {
 	c := constraints.NewSumBC(s.Trail, terms, total)
 	s.core.AddConstraint(c)
@@ -82,6 +87,6 @@ func (s *Solver) LowerEqual(lhs core.VarIntRange, rhs core.VarIntRange) {
 	s.core.AddConstraint(c)
 }
 
-func (s *Solver) Solve(h search.Heuristic) {
-	s.dfs.Search(h)
+func (s *Solver) Solve(h search.Heuristic) search.Stats {
+	return s.dfs.Search(h)
 }

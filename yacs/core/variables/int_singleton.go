@@ -51,6 +51,10 @@ func (x *intSingletonVar) Max() int {
 	return int(*x)
 }
 
+func (x *intSingletonVar) Delta(oldSize int, outDelta *[]int) {
+	return
+}
+
 func (x *intSingletonVar) Assign(v int) bool {
 	return *x == intSingletonVar(v)
 }

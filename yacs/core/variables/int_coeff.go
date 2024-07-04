@@ -52,6 +52,13 @@ func (x *IntVarCoeffView) Max() int {
 	}
 }
 
+func (x *IntVarCoeffView) Delta(oldSize int, outDelta *[]int) {
+	x.ref.Delta(oldSize, outDelta)
+	for i, v := range *outDelta {
+		(*outDelta)[i] = v * x.coeff
+	}
+}
+
 func (x *IntVarCoeffView) Assign(v int) bool {
 	if v%x.coeff != 0 {
 		return false

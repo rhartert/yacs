@@ -17,6 +17,7 @@ type VarBool interface {
 type VarIntSet interface {
 	Remove(v int) bool
 	WatchRemove(c Constraint)
+	Delta(oldSize int, outDelta *[]int)
 
 	VarIntRange
 }

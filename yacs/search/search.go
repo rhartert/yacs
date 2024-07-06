@@ -1,5 +1,7 @@
 package search
 
+import "fmt"
+
 type Decision interface {
 	Apply() bool
 }
@@ -46,7 +48,7 @@ type Stats struct {
 	Solutions int
 }
 
-func (dfs *DFSearch) Search(h Heuristic) (stats Stats) {
+func (dfs *DFSearch) Search(h Heuristic, maxSols int) (stats Stats) {
 
 	if !dfs.State.Propagate() { // root is a failed node
 		stats.Conflicts++
@@ -75,6 +77,9 @@ func (dfs *DFSearch) Search(h Heuristic) (stats Stats) {
 		// Save the current state before applying the decision.
 		dfs.State.NewLevel()
 		stats.Nodes++
+		if stats.Nodes%100000 == 0 {
+			fmt.Println(stats)
+		}
 
 		if !d.Apply() || !dfs.State.Propagate() { // failed node
 			stats.Conflicts++
@@ -85,6 +90,10 @@ func (dfs *DFSearch) Search(h Heuristic) (stats Stats) {
 		if !dfs.pushDecisions(h) { // no child node
 			stats.Solutions++
 			dfs.solutionActions()
+			if maxSols != -1 && stats.Solutions == maxSols {
+				break // stop search
+			}
+
 			dfs.State.UndoLevel()
 			continue
 		}

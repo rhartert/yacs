@@ -87,6 +87,10 @@ func (s *Solver) LowerEqual(lhs core.VarIntRange, rhs core.VarIntRange) {
 	s.core.AddConstraint(c)
 }
 
+func (s *Solver) SolveOne(h search.Heuristic) search.Stats {
+	return s.dfs.Search(h, 1)
+}
+
 func (s *Solver) Solve(h search.Heuristic) search.Stats {
-	return s.dfs.Search(h)
+	return s.dfs.Search(h, -1)
 }

@@ -8,7 +8,7 @@ import (
 )
 
 type BinaryVarVal struct {
-	vars  []core.VarIntRange
+	vars  []core.VarIntSet
 	varFn func(int) int
 	valFn func(int) int
 
@@ -18,7 +18,7 @@ type BinaryVarVal struct {
 
 func NewBinaryIntSet(trail *rev.Trail, vars []core.VarIntSet, varFn func(int) int, valFn func(int) int) *BinaryVarVal {
 	bvv := &BinaryVarVal{
-		vars:         make([]core.VarIntRange, len(vars)),
+		vars:         make([]core.VarIntSet, len(vars)),
 		unassigned:   make([]int, len(vars)),
 		nUnassignedR: rev.NewR(trail, len(vars)),
 		varFn:        varFn,
@@ -34,7 +34,8 @@ func NewBinaryIntSet(trail *rev.Trail, vars []core.VarIntSet, varFn func(int) in
 }
 
 type decision struct {
-	x      core.VarIntRange
+	varID  int
+	x      core.VarIntSet
 	v      int
 	assign bool
 }
@@ -43,7 +44,7 @@ func (d *decision) Apply() bool {
 	if d.assign {
 		return d.x.Assign(d.v)
 	} else {
-		return d.x.UpdateMin(d.v + 1)
+		return d.x.Remove(d.v)
 	}
 }
 
@@ -57,8 +58,8 @@ func (bvv *BinaryVarVal) NextDecisions() []Decision {
 	v := bvv.valFn(varID)
 
 	return []Decision{
-		&decision{x, v, true},
-		&decision{x, v, false},
+		&decision{varID, x, v, true},
+		&decision{varID, x, v, false},
 	}
 }
 

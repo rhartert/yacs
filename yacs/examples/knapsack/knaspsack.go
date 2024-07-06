@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 	"time"
@@ -117,6 +118,13 @@ func main() {
 		bestValue = value.Min()
 		fmt.Println("New solution:", bestValue)
 	})
+
+	f, err := os.Create("cpuprof")
+	if err != nil {
+		log.Fatal(err)
+	}
+	pprof.StartCPUProfile(f)
+	defer pprof.StopCPUProfile()
 
 	tic := time.Now()
 

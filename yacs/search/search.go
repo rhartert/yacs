@@ -1,6 +1,8 @@
 package search
 
-import "fmt"
+import (
+	"time"
+)
 
 type Decision interface {
 	Apply() bool
@@ -15,12 +17,17 @@ type State interface {
 	UndoLevel()
 	UndoAll()
 	Propagate() bool
+	TightenObjective()
 }
 
 type DFSearch struct {
 	State       State
 	decisions   [][]Decision
 	solutionFns []func()
+
+	stats      Stats
+	printCount int
+	startTime  time.Time
 }
 
 func (dfs *DFSearch) pushDecisions(h Heuristic) bool {
@@ -48,20 +55,24 @@ type Stats struct {
 	Solutions int
 }
 
-func (dfs *DFSearch) Search(h Heuristic, maxSols int) (stats Stats) {
+func (dfs *DFSearch) Search(h Heuristic, stopFn func(stats Stats) bool) Stats {
+	// Reset seach
+	dfs.printCount = 0
+	dfs.startTime = time.Now()
+	dfs.stats = Stats{}
 
 	if !dfs.State.Propagate() { // root is a failed node
-		stats.Conflicts++
-		return
+		dfs.stats.Conflicts++
+		return dfs.stats
 	}
 
 	if !dfs.pushDecisions(h) { // no child node
-		stats.Solutions++
+		dfs.stats.Solutions++
 		dfs.solutionActions()
-		return
+		return dfs.stats
 	}
 
-	for len(dfs.decisions) != 0 {
+	for len(dfs.decisions) != 0 && !stopFn(dfs.stats) {
 		// Get next decision to apply.
 		ds := dfs.decisions[len(dfs.decisions)-1]
 
@@ -76,24 +87,18 @@ func (dfs *DFSearch) Search(h Heuristic, maxSols int) (stats Stats) {
 
 		// Save the current state before applying the decision.
 		dfs.State.NewLevel()
-		stats.Nodes++
-		if stats.Nodes%100000 == 0 {
-			fmt.Println(stats)
-		}
+		dfs.stats.Nodes++
 
 		if !d.Apply() || !dfs.State.Propagate() { // failed node
-			stats.Conflicts++
+			dfs.stats.Conflicts++
 			dfs.State.UndoLevel()
 			continue
 		}
 
 		if !dfs.pushDecisions(h) { // no child node
-			stats.Solutions++
+			dfs.stats.Solutions++
 			dfs.solutionActions()
-			if maxSols != -1 && stats.Solutions == maxSols {
-				break // stop search
-			}
-
+			dfs.State.TightenObjective()
 			dfs.State.UndoLevel()
 			continue
 		}
@@ -102,5 +107,5 @@ func (dfs *DFSearch) Search(h Heuristic, maxSols int) (stats Stats) {
 	dfs.State.UndoAll()
 	dfs.decisions = dfs.decisions[:0]
 
-	return
+	return dfs.stats
 }

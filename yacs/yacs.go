@@ -88,9 +88,33 @@ func (s *Solver) LowerEqual(lhs core.VarIntRange, rhs core.VarIntRange) {
 }
 
 func (s *Solver) SolveOne(h search.Heuristic) search.Stats {
-	return s.dfs.Search(h, 1)
+	return s.dfs.Search(h, func(stats search.Stats) bool {
+		return stats.Solutions == 1
+	})
+}
+
+func noStop(_ search.Stats) bool {
+	return false
+}
+
+func (s *Solver) Maximize(h search.Heuristic, obj core.VarIntRange) search.Stats {
+	s.core.Objective = core.Objective{
+		Obj:      obj,
+		Best:     obj.Min(),
+		Minimize: false,
+	}
+	return s.Solve(h)
+}
+
+func (s *Solver) Minimize(h search.Heuristic, obj core.VarIntRange) search.Stats {
+	s.core.Objective = core.Objective{
+		Obj:      obj,
+		Best:     obj.Max(),
+		Minimize: true,
+	}
+	return s.Solve(h)
 }
 
 func (s *Solver) Solve(h search.Heuristic) search.Stats {
-	return s.dfs.Search(h, -1)
+	return s.dfs.Search(h, noStop)
 }

@@ -127,20 +127,11 @@ func main() {
 	defer pprof.StopCPUProfile()
 
 	tic := time.Now()
+	stats := solver.Maximize(h, value)
+	toc := time.Now()
 
-	for {
-		stats := solver.SolveOne(h)
-		if stats.Solutions == 1 {
-			if value.UpdateMin(bestValue + 1) {
-				continue
-			}
-		}
-
-		toc := time.Now()
-		fmt.Println("Optimal:   ", bestValue)
-		fmt.Println("#Nodes:    ", stats.Nodes)
-		fmt.Println("#Conflicts:", stats.Conflicts)
-		fmt.Println("Elapsed:   ", toc.Sub(tic).Milliseconds(), "ms")
-		break
-	}
+	fmt.Println("Optimal:   ", bestValue)
+	fmt.Println("#Nodes:    ", stats.Nodes)
+	fmt.Println("#Conflicts:", stats.Conflicts)
+	fmt.Println("Elapsed:   ", toc.Sub(tic).Milliseconds(), "ms")
 }

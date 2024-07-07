@@ -58,7 +58,7 @@ func (core *Core) Propagate() bool {
 		return false
 	}
 
-	ok := true
+	ok := core.Objective.Propagate()
 	for !core.PropagQueue.IsEmpty() && ok {
 		c := core.PropagQueue.Dequeue()
 
@@ -81,7 +81,36 @@ func (core *Core) Propagate() bool {
 	return ok
 }
 
+func (core *Core) TightenObjective() {
+	core.Objective.Tighten()
+}
+
 type Objective struct {
+	Obj      VarIntRange
+	Minimize bool
+	Best     int
+}
+
+func (o *Objective) Tighten() {
+	if o.Obj == nil {
+		return
+	}
+	if o.Minimize {
+		o.Best = o.Obj.Max() - 1
+	} else {
+		o.Best = o.Obj.Min() + 1
+	}
+}
+
+func (o *Objective) Propagate() bool {
+	if o.Obj == nil {
+		return true
+	}
+	if o.Minimize {
+		return o.Obj.UpdateMax(o.Best)
+	} else {
+		return o.Obj.UpdateMin(o.Best)
+	}
 }
 
 type DFSSearch struct {

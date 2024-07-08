@@ -6,7 +6,20 @@ import (
 	"github.com/rhartert/gofzn/fzn"
 )
 
+func (h *handler) HandleVarDeclaration(vd *fzn.VarDeclaration) error {
+	if vd.Array == nil {
+		return h.parseSingleVar(vd)
+	} else {
+		return h.parseVarArray(vd)
+	}
+}
+
 func (h *handler) parseSingleVar(vd *fzn.VarDeclaration) error {
+	id, err := h.claimID(vd.Identifier)
+	if err != nil {
+		return err
+	}
+
 	isDefined := false
 	isIntroduced := false
 	for _, ann := range vd.Annotations {
@@ -18,7 +31,7 @@ func (h *handler) parseSingleVar(vd *fzn.VarDeclaration) error {
 		}
 	}
 
-	h.variables[vd.Identifier] = &Variable{
+	h.variables[id] = &Variable{
 		isDefined:    isDefined,
 		isIntroduced: isIntroduced,
 		varType:      vd.Variable,
@@ -28,6 +41,11 @@ func (h *handler) parseSingleVar(vd *fzn.VarDeclaration) error {
 }
 
 func (h *handler) parseVarArray(vd *fzn.VarDeclaration) error {
+	id, err := h.claimID(vd.Identifier)
+	if err != nil {
+		return err
+	}
+
 	isDefined := false
 	isIntroduced := false
 	for _, ann := range vd.Annotations {
@@ -44,12 +62,19 @@ func (h *handler) parseVarArray(vd *fzn.VarDeclaration) error {
 		return err
 	}
 
-	size := vd.Array.End - vd.Array.Start + 1
-	if size != len(vd.Exprs) {
+	ids := make([]int, vd.Array.End-vd.Array.Start+1)
+	h.arrays[id] = array{ids: ids}
+
+	if len(ids) != len(vd.Exprs) {
 		return fmt.Errorf("number of expression do not match array index")
 	}
 
-	for _, id := range identifiers {
+	for _, identifier := range identifiers {
+		id, err := h.claimID(identifier)
+		if err != nil {
+			return err
+		}
+
 		h.variables[id] = &Variable{
 			isDefined:    isDefined,
 			isIntroduced: isIntroduced,
@@ -58,9 +83,5 @@ func (h *handler) parseVarArray(vd *fzn.VarDeclaration) error {
 		}
 	}
 
-	h.arrays[vd.Identifier] = array{
-		identifiers: identifiers,
-		isVariable:  true,
-	}
 	return nil
 }

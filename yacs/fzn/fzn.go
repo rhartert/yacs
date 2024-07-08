@@ -22,33 +22,50 @@ type Variable struct {
 	annotations  []fzn.Annotation
 }
 
+type param struct {
+	ID      string
+	Literal fzn.Literal
+}
+
 type array struct {
-	identifiers []string
-	isVariable  bool
-	isParam     bool
+	ids []int
 }
 
 type handler struct {
-	solver      *yacs.Solver         // the solver
-	arrays      map[string]array     // set of arrays
-	constraints []Constraint         // constraints
-	variables   map[string]*Variable // variables
+	claimed map[string]int
+	next    int
+
+	solver      *yacs.Solver      // the solver
+	arrays      map[int]array     // set of arrays
+	constraints []Constraint      // constraints
+	params      map[int]param     // parameters
+	variables   map[int]*Variable // variables
+}
+
+func (h *handler) nextID() int {
+	id := h.next
+	h.next++
+	return id
+}
+
+func (h *handler) claimID(identifier string) (int, error) {
+	if _, ok := h.claimed[identifier]; ok {
+		return 0, fmt.Errorf("identifier already used: %q", identifier)
+	}
+	id := h.nextID()
+	h.claimed[identifier] = id
+	return id, nil
+}
+
+func (h *handler) getID(identifier string) (int, error) {
+	if id, ok := h.claimed[identifier]; ok {
+		return id, nil
+	}
+	return 0, fmt.Errorf("unknown identifier: %q", identifier)
 }
 
 func (h *handler) HandlePredicate(p *fzn.Predicate) error {
 	return nil // drop predicate
-}
-
-func (h *handler) HandleParamDeclaration(pd *fzn.ParamDeclaration) error {
-	return fmt.Errorf("not implemented")
-}
-
-func (h *handler) HandleVarDeclaration(vd *fzn.VarDeclaration) error {
-	if vd.Array == nil {
-		return h.parseSingleVar(vd)
-	} else {
-		return h.parseVarArray(vd)
-	}
 }
 
 func (h *handler) HandleConstraint(c *fzn.Constraint) error {

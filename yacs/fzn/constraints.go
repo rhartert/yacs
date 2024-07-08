@@ -25,7 +25,12 @@ func (h *handler) parseConstraint(c *fzn.Constraint) (*Constraint, error) {
 	constraint := &Constraint{Type: ct, Anns: c.Annotations, Defines: d}
 
 	if d != "" {
-		x, ok := h.variables[d]
+		id, err := h.getID(d)
+		if err != nil {
+			return nil, err
+		}
+
+		x, ok := h.variables[id]
 		if !ok {
 			return nil, fmt.Errorf("unknown variable %s", d)
 		}

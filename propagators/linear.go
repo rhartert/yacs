@@ -116,10 +116,10 @@ func (p *LinearLE) Propagate(ctx *engine.PropagationContext) bool {
 	if minSum > p.rhs {
 		slack := minSum - p.rhs - 1
 		if !guardActive {
-			reason := p.buildSumReason(-1, slack, false)
+			reason := p.buildSumReason(excludeNone, slack, false)
 			return ctx.Post(p.guard.Not(), reason)
 		}
-		reason := p.buildSumReason(-1, slack, p.hasGuard)
+		reason := p.buildSumReason(excludeNone, slack, p.hasGuard)
 		return ctx.Conflict(reason)
 	}
 	if !guardActive {
@@ -233,31 +233,44 @@ func (p *LinearLE) tightenTerm(ctx *engine.PropagationContext, idx int, rhsForId
 	t := p.terms[idx]
 	base := engine.NewIntVar(t.id)
 	if t.scale > 0 {
-		newUB := floorDivInt64(rhsForIdx, t.scale)
-		if newUB >= int64(ctx.UpperBound(base)) {
+		if t.scale*int64(ctx.UpperBound(base)) <= rhsForIdx {
 			return true
 		}
-		// Negation of [x <= newUB] is [x >= newUB+1], giving exact slack
-		// s*(newUB+1) - rhsForIdx - 1 >= 0.
-		slack := t.scale*(newUB+1) - rhsForIdx - 1
+		var newUB, slack int64
+		if t.scale == 1 {
+			newUB = rhsForIdx
+		} else {
+			newUB = floorDivInt64(rhsForIdx, t.scale)
+			// Negation of [x <= newUB] is [x >= newUB+1], giving exact slack
+			// s*(newUB+1) - rhsForIdx - 1 >= 0.
+			slack = t.scale*(newUB+1) - rhsForIdx - 1
+		}
 		reason := p.buildSumReason(idx, slack, p.hasGuard)
 		return ctx.Post(clampedLE(t.id, newUB), reason)
 	}
 
-	absScale := -t.scale
-	newLB := ceilDivInt64(-rhsForIdx, absScale)
-	if newLB <= int64(ctx.LowerBound(base)) {
+	if t.scale*int64(ctx.LowerBound(base)) <= rhsForIdx {
 		return true
 	}
-	// Negation of [x >= newLB] is [x <= newLB-1], contributing -absScale*(newLB-1).
-	slack := -absScale*(newLB-1) - rhsForIdx - 1
+	var newLB, slack int64
+	if t.scale == -1 {
+		newLB = -rhsForIdx
+	} else {
+		absScale := -t.scale
+		newLB = ceilDivInt64(-rhsForIdx, absScale)
+		// Negation of [x >= newLB] is [x <= newLB-1], contributing -absScale*(newLB-1).
+		slack = -absScale*(newLB-1) - rhsForIdx - 1
+	}
 	reason := p.buildSumReason(idx, slack, p.hasGuard)
 	return ctx.Post(clampedGE(t.id, newLB), reason)
 }
 
+const excludeNone = -1
+
 // buildSumReason constructs a slack-lifted conjunction of currently true bounds
-// over all terms (except exclude) such that the total relaxation never exceeds
-// slack. Bounds relaxed back to a domain's immutable initial bound are omitted.
+// over all terms except exclude (pass excludeNone / < 0 to include all terms)
+// such that the total relaxation never exceeds slack. Bounds relaxed back to a
+// domain's immutable initial bound are omitted.
 func (p *LinearLE) buildSumReason(exclude int, slack int64, includeGuard bool) []engine.Predicate {
 	buf := p.reasonBuf[:0]
 	if includeGuard {
@@ -275,8 +288,14 @@ func (p *LinearLE) buildSumReason(exclude int, slack int64, includeGuard bool) [
 				continue
 			}
 			if slack > 0 {
-				relax := min(slack/t.scale, steps)
-				slack -= relax * t.scale
+				var relax int64
+				if t.scale == 1 {
+					relax = min(slack, steps)
+					slack -= relax
+				} else {
+					relax = min(slack/t.scale, steps)
+					slack -= relax * t.scale
+				}
 				cur -= relax
 				if cur <= t.initMin {
 					continue
@@ -290,8 +309,14 @@ func (p *LinearLE) buildSumReason(exclude int, slack int64, includeGuard bool) [
 				continue
 			}
 			if slack > 0 {
-				relax := min(slack/absScale, steps)
-				slack -= relax * absScale
+				var relax int64
+				if absScale == 1 {
+					relax = min(slack, steps)
+					slack -= relax
+				} else {
+					relax = min(slack/absScale, steps)
+					slack -= relax * absScale
+				}
 				cur += relax
 				if cur >= t.initMin {
 					continue
@@ -402,6 +427,8 @@ func varContains64(ctx *engine.PropagationContext, v engine.IntVar, val int64) b
 	return ctx.Contains(v, int32(val))
 }
 
+// clampedGE/clampedLE clamp bounds relative to [MinInt32+1, MaxInt32-1] so
+// Predicate.Not() never overflows int32 and tracker sentinels are never hit.
 func clampedGE(id engine.DomainID, bound int64) engine.Predicate {
 	if bound > math.MaxInt32-1 {
 		return engine.FalsePredicate

@@ -132,11 +132,16 @@ func (p *TimeTableGHS) Propagate(ctx *engine.PropagationContext) bool {
 	}
 
 	maxHeight, peakTime := p.buildProfile(ctx)
+
+	ubCap := int64(ctx.UpperBound(p.capacity))
+	if !p.checkSingleTaskDemands(ctx, ubCap) {
+		return false
+	}
+
 	if len(p.profile) == 0 {
 		return true
 	}
 
-	ubCap := int64(ctx.UpperBound(p.capacity))
 	if maxHeight > ubCap {
 		reason := p.buildOverloadReason(peakTime, ubCap)
 		return ctx.Conflict(reason)
@@ -149,10 +154,43 @@ func (p *TimeTableGHS) Propagate(ctx *engine.PropagationContext) bool {
 		}
 	}
 
-	if !p.filterLowerBounds(ctx, ubCap) {
+	if !p.filterLowerBounds(ctx, maxHeight, ubCap) {
 		return false
 	}
-	return p.filterUpperBounds(ctx, ubCap)
+	return p.filterUpperBounds(ctx, maxHeight, ubCap)
+}
+
+// checkSingleTaskDemands catches individual task demand overloads (dem_i > ubCap)
+// and tightens lb(capacity) >= dem_i even when no task has a mandatory part yet,
+// since every active task (dur >= 1) executes at t = start_i.
+func (p *TimeTableGHS) checkSingleTaskDemands(ctx *engine.PropagationContext, ubCap int64) bool {
+	lbCap := int64(ctx.LowerBound(p.capacity))
+	for i, task := range p.tasks {
+		dem := p.dem[i]
+		if dem <= 0 {
+			continue
+		}
+		if dem > ubCap {
+			slack := dem - ubCap - 1
+			buf := p.reasonBuf[:0]
+			buf, slack = p.appendLiftedCapacity(buf, ubCap, slack)
+			buf, _ = p.appendLiftedDemand(buf, i, slack)
+			p.reasonBuf = buf
+			return ctx.Conflict(buf)
+		}
+		if dem > lbCap {
+			buf := p.reasonBuf[:0]
+			if !task.Demand.IsConst() && dem > p.initDemLB[i] {
+				buf = append(buf, varGE64(task.Demand, dem))
+			}
+			p.reasonBuf = buf
+			if !ctx.Post(varGE64(p.capacity, dem), buf) {
+				return false
+			}
+			lbCap = int64(ctx.LowerBound(p.capacity))
+		}
+	}
+	return true
 }
 
 // buildProfile computes mandatory parts [lst_i, earliestEnd_i) and sweeps
@@ -212,11 +250,11 @@ func (p *TimeTableGHS) buildProfile(ctx *engine.PropagationContext) (maxHeight, 
 }
 
 // filterLowerBounds sweeps left-to-right per unfixed active task, jumping
-// lb(start_i) past any overloaded rectangle in big steps of up to dur_i.
-func (p *TimeTableGHS) filterLowerBounds(ctx *engine.PropagationContext, ubCap int64) bool {
+// lb(start_i) past each overloaded rectangle in a single O(1) lifted step.
+func (p *TimeTableGHS) filterLowerBounds(ctx *engine.PropagationContext, maxHeight, ubCap int64) bool {
 	for i, task := range p.tasks {
 		dem := p.dem[i]
-		if dem <= 0 || p.est[i] == p.lst[i] {
+		if dem <= 0 || p.est[i] == p.lst[i] || maxHeight+dem <= ubCap {
 			continue
 		}
 
@@ -235,6 +273,8 @@ func (p *TimeTableGHS) filterLowerBounds(ctx *engine.PropagationContext, ubCap i
 				continue
 			}
 
+			// Exact because p.profile splits at every mandatory-part boundary, so
+			// task i's mandatory part either covers r completely or is disjoint.
 			effHeight := r.height
 			if hasMP && oldLst <= r.start && r.end <= oldEarliestEnd {
 				effHeight -= dem
@@ -243,25 +283,27 @@ func (p *TimeTableGHS) filterLowerBounds(ctx *engine.PropagationContext, ubCap i
 				continue
 			}
 
-			for est < r.end {
-				t := min(r.end-1, est+dur-1)
-				reason := p.buildTaskFilterReason(i, t, ubCap, true)
-				if !ctx.Post(varGE64(task.Start, t+1), reason) {
-					return false
-				}
-				est = int64(ctx.LowerBound(task.Start))
+			// Every covering task j occupies all of [lo, hi) ⊆ [r.start, r.end),
+			// ruling out start_i ∈ [lo-dur+1, r.end-1] in a single step independent
+			// of rectangle width (reduces to pointwise at r.end-1 when est+dur >= r.end).
+			lo := min(r.end-1, est+dur-1)
+			hi := r.end
+			reason := p.buildTaskFilterReason(i, lo, hi, ubCap, true)
+			if !ctx.Post(varGE64(task.Start, r.end), reason) {
+				return false
 			}
+			est = int64(ctx.LowerBound(task.Start))
 		}
 	}
 	return true
 }
 
 // filterUpperBounds is the right-to-left symmetric dual of filterLowerBounds,
-// pulling ub(start_i) left past any overloaded rectangle in big steps of up to dur_i.
-func (p *TimeTableGHS) filterUpperBounds(ctx *engine.PropagationContext, ubCap int64) bool {
+// pulling ub(start_i) left past each overloaded rectangle in a single O(1) step.
+func (p *TimeTableGHS) filterUpperBounds(ctx *engine.PropagationContext, maxHeight, ubCap int64) bool {
 	for i, task := range p.tasks {
 		dem := p.dem[i]
-		if dem <= 0 || p.est[i] == p.lst[i] {
+		if dem <= 0 || p.est[i] == p.lst[i] || maxHeight+dem <= ubCap {
 			continue
 		}
 
@@ -280,6 +322,8 @@ func (p *TimeTableGHS) filterUpperBounds(ctx *engine.PropagationContext, ubCap i
 				continue
 			}
 
+			// Exact because p.profile splits at every mandatory-part boundary, so
+			// task i's mandatory part either covers r completely or is disjoint.
 			effHeight := r.height
 			if hasMP && oldLst <= r.start && r.end <= oldEarliestEnd {
 				effHeight -= dem
@@ -288,14 +332,15 @@ func (p *TimeTableGHS) filterUpperBounds(ctx *engine.PropagationContext, ubCap i
 				continue
 			}
 
-			for lst+dur > r.start {
-				t := max(r.start, lst)
-				reason := p.buildTaskFilterReason(i, t, ubCap, false)
-				if !ctx.Post(varLE64(task.Start, t-dur), reason) {
-					return false
-				}
-				lst = int64(ctx.UpperBound(task.Start))
+			// Every covering task j occupies all of [lo, hi) ⊆ [r.start, r.end),
+			// ruling out start_i ∈ [r.start-dur+1, hi-1] in a single step.
+			lo := r.start
+			hi := max(r.start, lst) + 1
+			reason := p.buildTaskFilterReason(i, lo, hi, ubCap, false)
+			if !ctx.Post(varLE64(task.Start, r.start-dur), reason) {
+				return false
 			}
+			lst = int64(ctx.UpperBound(task.Start))
 		}
 	}
 	return true
@@ -309,7 +354,7 @@ func (p *TimeTableGHS) buildOverloadReason(t, ubCap int64) []engine.Predicate {
 
 	buf := p.reasonBuf[:0]
 	buf, slack = p.appendLiftedCapacity(buf, ubCap, slack)
-	buf = p.appendCoveringTasks(buf, cover, t, slack)
+	buf = p.appendCoveringTasks(buf, cover, t, t+1, slack)
 	p.reasonBuf = buf
 	return buf
 }
@@ -326,34 +371,34 @@ func (p *TimeTableGHS) buildPeakReason(peakTime int64) []engine.Predicate {
 	p.coverBuf = cover
 
 	buf := p.reasonBuf[:0]
-	buf = p.appendCoveringTasks(buf, cover, peakTime, 0)
+	buf = p.appendCoveringTasks(buf, cover, peakTime, peakTime+1, 0)
 	p.reasonBuf = buf
 	return buf
 }
 
-// buildTaskFilterReason explains pushing task i away from time t (either
-// [start_i >= t+1] when filterLB is true, or [start_i <= t-dur_i] otherwise)
-// using task i's pointwise lifted bound plus a minimal subset of other tasks
-// covering t whose demands with task i exceed ubCap.
-func (p *TimeTableGHS) buildTaskFilterReason(taskIdx int, t, ubCap int64, filterLB bool) []engine.Predicate {
+// buildTaskFilterReason explains pushing task i past overloaded sub-interval
+// [lo, hi) (either [start_i >= hi] when filterLB is true, or
+// [start_i <= lo - dur_i] otherwise) using task i's lifted bound plus a minimal
+// subset of other tasks covering all of [lo, hi) whose demands with task i exceed ubCap.
+func (p *TimeTableGHS) buildTaskFilterReason(taskIdx int, lo, hi, ubCap int64, filterLB bool) []engine.Predicate {
 	demI := p.dem[taskIdx]
-	cover, sumOther := p.collectCoveringSubset(taskIdx, t, ubCap-demI)
+	cover, sumOther := p.collectCoveringSubset(taskIdx, lo, ubCap-demI)
 	slack := sumOther + demI - ubCap - 1
 
 	buf := p.reasonBuf[:0]
 	task := p.tasks[taskIdx]
 	if filterLB {
-		liftedStart := t - int64(task.Duration) + 1
+		liftedStart := lo - int64(task.Duration) + 1
 		if liftedStart > p.initStartLB[taskIdx] {
 			buf = append(buf, varGE64(task.Start, liftedStart))
 		}
-	} else if t < p.initStartUB[taskIdx] {
-		buf = append(buf, varLE64(task.Start, t))
+	} else if hi-1 < p.initStartUB[taskIdx] {
+		buf = append(buf, varLE64(task.Start, hi-1))
 	}
 
 	buf, slack = p.appendLiftedCapacity(buf, ubCap, slack)
 	buf, slack = p.appendLiftedDemand(buf, taskIdx, slack)
-	buf = p.appendCoveringTasks(buf, cover, t, slack)
+	buf = p.appendCoveringTasks(buf, cover, lo, hi, slack)
 	p.reasonBuf = buf
 	return buf
 }
@@ -422,17 +467,19 @@ func (p *TimeTableGHS) appendLiftedDemand(
 	return buf, slack
 }
 
+// appendCoveringTasks appends lifted bounds asserting that each task in cover
+// occupies the entire half-open interval [lo, hi) (with [lo, lo+1) pointwise).
 func (p *TimeTableGHS) appendCoveringTasks(
 	buf []engine.Predicate,
 	cover []int,
-	t, slack int64,
+	lo, hi, slack int64,
 ) []engine.Predicate {
 	for _, j := range cover {
 		tj := p.tasks[j]
-		if t < p.initStartUB[j] {
-			buf = append(buf, varLE64(tj.Start, t))
+		if lo < p.initStartUB[j] {
+			buf = append(buf, varLE64(tj.Start, lo))
 		}
-		liftedStart := t - int64(tj.Duration) + 1
+		liftedStart := hi - int64(tj.Duration)
 		if liftedStart > p.initStartLB[j] {
 			buf = append(buf, varGE64(tj.Start, liftedStart))
 		}

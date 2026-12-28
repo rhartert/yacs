@@ -21,20 +21,58 @@ type ReifiedEQ struct {
 
 // NewReifiedEQ creates a propagator enforcing b <=> (x == y + offset).
 func NewReifiedEQ(b engine.BoolVar, x, y engine.IntVar, offset int32) *ReifiedEQ {
-	sameView := (x.IsConst() && y.IsConst()) ||
-		(!x.IsConst() && !y.IsConst() && x.ID == y.ID && x.Scale == y.Scale)
 	return &ReifiedEQ{
 		b:        b,
 		x:        x,
 		y:        y,
 		offset:   offset,
-		sameView: sameView,
+		sameView: sameAffineBasis(x, y),
 	}
 }
 
 // AddReifiedEQ adds a ReifiedEQ propagator enforcing b <=> (x == y + offset).
 func AddReifiedEQ(s *engine.Solver, b engine.BoolVar, x, y engine.IntVar, offset int32) error {
 	return s.AddPropagator(NewReifiedEQ(b, x, y, offset))
+}
+
+// Priority returns engine.PriorityFast.
+func (p *ReifiedEQ) Priority() int {
+	return engine.PriorityFast
+}
+
+// Init registers watches on b, x, and y. Watching EventAny on x and y ensures
+// interior hole removals wake the propagator when the opposite variable is fixed.
+func (p *ReifiedEQ) Init(ctx *engine.InitContext) error {
+	if p.sameView {
+		return nil
+	}
+	ctx.WatchAssign(p.b.IntVar())
+	if !p.x.IsConst() {
+		ctx.WatchDomain(p.x.ID, engine.EventAny)
+	}
+	if !p.y.IsConst() {
+		ctx.WatchDomain(p.y.ID, engine.EventAny)
+	}
+	return nil
+}
+
+// Propagate enforces b <=> (x == y + offset) based on the current truth value of b.
+func (p *ReifiedEQ) Propagate(ctx *engine.PropagationContext) bool {
+	if p.sameView {
+		if int64(p.x.Offset)-int64(p.y.Offset) == int64(p.offset) {
+			return ctx.Post(p.b.True(), nil)
+		}
+		return ctx.Post(p.b.False(), nil)
+	}
+
+	switch ctx.Eval(p.b.True()) {
+	case engine.TruthTrue:
+		return p.propagateEqual(ctx)
+	case engine.TruthFalse:
+		return p.propagateNotEqual(ctx)
+	default:
+		return p.propagateUnknown(ctx)
+	}
 }
 
 // AddReifiedLE enforces b <=> (x <= y + offset) using two half-reified LinearLE
@@ -86,64 +124,16 @@ func AddBoolOr(s *engine.Solver, b engine.BoolVar, lits ...engine.Predicate) boo
 	return s.AddNogood(nogood...)
 }
 
-// Priority returns engine.PriorityFast.
-func (p *ReifiedEQ) Priority() int {
-	return engine.PriorityFast
-}
-
-// Init registers watches on b, x, and y. Watching EventAny on x and y ensures
-// interior hole removals wake the propagator when the opposite variable is fixed.
-func (p *ReifiedEQ) Init(ctx *engine.InitContext) error {
-	if p.sameView {
-		return nil
-	}
-	ctx.WatchAssign(p.b.IntVar())
-	if !p.x.IsConst() {
-		ctx.WatchDomain(p.x.ID, engine.EventAny)
-	}
-	if !p.y.IsConst() {
-		ctx.WatchDomain(p.y.ID, engine.EventAny)
-	}
-	return nil
-}
-
-// Propagate enforces b <=> (x == y + offset) based on the current truth value of b.
-func (p *ReifiedEQ) Propagate(ctx *engine.PropagationContext) bool {
-	if p.sameView {
-		if int64(p.x.Offset)-int64(p.y.Offset) == int64(p.offset) {
-			return ctx.Post(p.b.True(), nil)
-		}
-		return ctx.Post(p.b.False(), nil)
-	}
-
-	switch ctx.Eval(p.b.True()) {
-	case engine.TruthTrue:
-		return p.propagateEqual(ctx)
-	case engine.TruthFalse:
-		return p.propagateNotEqual(ctx)
-	default:
-		return p.propagateUnknown(ctx)
-	}
-}
-
 // propagateEqual enforces x == y + offset given b == true.
 func (p *ReifiedEQ) propagateEqual(ctx *engine.PropagationContext) bool {
 	xLB, xUB := int64(ctx.LowerBound(p.x)), int64(ctx.UpperBound(p.x))
 	yLB, yUB := int64(ctx.LowerBound(p.y)), int64(ctx.UpperBound(p.y))
 	off := int64(p.offset)
 
-	if xUB < yLB+off {
-		split := midpointInt64(xUB, yLB+off-1)
+	if r1, r2, disjoint := p.disjointBoundsReason(xLB, xUB, yLB, yUB, off); disjoint {
 		p.reason[0] = p.b.True()
-		p.reason[1] = varLE64(p.x, split)
-		p.reason[2] = varGE64(p.y, split-off+1)
-		return ctx.Conflict(p.reason[:3])
-	}
-	if xLB > yUB+off {
-		split := midpointInt64(yUB+off+1, xLB)
-		p.reason[0] = p.b.True()
-		p.reason[1] = varGE64(p.x, split)
-		p.reason[2] = varLE64(p.y, split-off-1)
+		p.reason[1] = r1
+		p.reason[2] = r2
 		return ctx.Conflict(p.reason[:3])
 	}
 
@@ -235,21 +225,15 @@ func (p *ReifiedEQ) propagateUnknown(ctx *engine.PropagationContext) bool {
 	yLB, yUB := int64(ctx.LowerBound(p.y)), int64(ctx.UpperBound(p.y))
 	off := int64(p.offset)
 
-	if xUB < yLB+off {
-		split := midpointInt64(xUB, yLB+off-1)
-		p.reason[0] = varLE64(p.x, split)
-		p.reason[1] = varGE64(p.y, split-off+1)
-		return ctx.Post(p.b.False(), p.reason[:2])
-	}
-	if xLB > yUB+off {
-		split := midpointInt64(yUB+off+1, xLB)
-		p.reason[0] = varGE64(p.x, split)
-		p.reason[1] = varLE64(p.y, split-off-1)
+	if r1, r2, disjoint := p.disjointBoundsReason(xLB, xUB, yLB, yUB, off); disjoint {
+		p.reason[0] = r1
+		p.reason[1] = r2
 		return ctx.Post(p.b.False(), p.reason[:2])
 	}
 
 	if xLB == xUB {
 		if yLB == yUB {
+			// Disjoint checks above guarantee xLB == yLB + off here.
 			p.reason[0] = varEQ64(p.x, xLB)
 			p.reason[1] = varEQ64(p.y, yLB)
 			return ctx.Post(p.b.True(), p.reason[:2])
@@ -268,6 +252,31 @@ func (p *ReifiedEQ) propagateUnknown(ctx *engine.PropagationContext) bool {
 		return ctx.Post(p.b.False(), p.reason[:2])
 	}
 	return true
+}
+
+// disjointBoundsReason returns a midpoint-lifted separating pair of bounds
+// whenever [xLB, xUB] and [yLB+off, yUB+off] are strictly disjoint.
+func (p *ReifiedEQ) disjointBoundsReason(
+	xLB, xUB, yLB, yUB, off int64,
+) (r1, r2 engine.Predicate, disjoint bool) {
+	if xUB < yLB+off {
+		split := midpointInt64(xUB, yLB+off-1)
+		return varLE64(p.x, split), varGE64(p.y, split-off+1), true
+	}
+	if xLB > yUB+off {
+		split := midpointInt64(yUB+off+1, xLB)
+		return varGE64(p.x, split), varLE64(p.y, split-off-1), true
+	}
+	return engine.NoPredicate, engine.NoPredicate, false
+}
+
+// sameAffineBasis reports whether x and y have a constant difference
+// (x - y == x.Offset - y.Offset) because both are constants or share ID and Scale.
+func sameAffineBasis(x, y engine.IntVar) bool {
+	if x.IsConst() && y.IsConst() {
+		return true
+	}
+	return !x.IsConst() && !y.IsConst() && x.ID == y.ID && x.Scale == y.Scale
 }
 
 func midpointInt64(lo, hi int64) int64 {

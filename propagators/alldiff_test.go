@@ -2,6 +2,7 @@ package propagators
 
 import (
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/rhartert/yacs/engine"
@@ -448,10 +449,97 @@ func TestAllDifferentZeroAllocSortAndBuildRanks(t *testing.T) {
 				idx[i] = i
 			}
 			sortIndicesAsc(idx, keys)
-			sortIndicesDesc(idx, keys)
+			slices.Reverse(idx)
 		})
 		if allocs != 0 {
 			t.Fatalf("n=%d sortIndices allocated %.1f times/run, want 0", n, allocs)
+		}
+	}
+}
+
+func TestAllDifferentDuplicateSharedBasisAndBridgedHall(t *testing.T) {
+	// 1. Duplicate identical view [x, x] on [0, MaxVal] -> root UNSAT with 0 decisions.
+	sDup := engine.NewSolver()
+	xDup := sDup.NewIntVar(0, engine.MaxVal)
+	if err := sDup.AddPropagator(NewAllDifferent([]engine.IntVar{xDup, xDup})); err != nil {
+		t.Fatal(err)
+	}
+	if st := sDup.Solve(); st != engine.Unsatisfiable {
+		t.Fatalf("duplicate [x, x] status = %v, want Unsatisfiable", st)
+	}
+	if d := sDup.Statistics().Decisions; d != 0 {
+		t.Fatalf("expected 0 decisions for duplicate [x, x], got %d", d)
+	}
+
+	// 2. Shared-DomainID cascade: [y, x+1, x, z] with y=5, x in [5,6], z in [6,7].
+	// Removing 5 from x forces x=6 and simultaneously assigns sibling x+1=7,
+	// which MUST cascade in the same FC pass to remove 7 from z -> z=6 -> CONFLICT with x=6!
+	sShared := engine.NewSolver()
+	y := sShared.NewIntVar(5, 5)
+	x := sShared.NewIntVar(5, 6)
+	z := sShared.NewIntVar(6, 7)
+	if err := sShared.AddPropagator(NewAllDifferent([]engine.IntVar{y, x.OffsetBy(1), x, z})); err != nil {
+		t.Fatal(err)
+	}
+	if st := sShared.Solve(); st != engine.Unsatisfiable {
+		t.Fatalf("shared-DomainID cascade status = %v, want Unsatisfiable", st)
+	}
+	if d := sShared.Statistics().Decisions; d != 0 {
+		t.Fatalf("expected 0 decisions on shared-DomainID cascade, got %d", d)
+	}
+
+	// 3. Bridged adjacent Hall intervals: {a,b} in [1,2], {c,d} in [4,5], e in [1,5]
+	// form a Hall interval of size 5 over [1,5], pruning f in [1,7] to >= 6 at root!
+	sBridge := engine.NewSolver()
+	a := sBridge.NewIntVar(1, 2)
+	b := sBridge.NewIntVar(1, 2)
+	c := sBridge.NewIntVar(4, 5)
+	d := sBridge.NewIntVar(4, 5)
+	e := sBridge.NewIntVar(1, 5)
+	f := sBridge.NewIntVar(1, 7)
+	if err := sBridge.AddPropagator(NewAllDifferent([]engine.IntVar{a, b, c, d, e, f})); err != nil {
+		t.Fatal(err)
+	}
+	if st := sBridge.Minimize(f, nil); st != engine.Satisfiable || sBridge.Value(f) != 6 {
+		t.Fatalf("bridged Hall interval: status=%v min(f)=%d, want SAT 6", st, sBridge.Value(f))
+	}
+
+	// 4. AllDifferent with |Scale| > 1 views verified against brute-force oracle.
+	for _, useCPIP := range []bool{false, true} {
+		opts := engine.DefaultOptions
+		opts.UseCPIP = useCPIP
+		s := engine.NewSolver(opts)
+		u0 := s.NewIntVar(0, 3)
+		u1 := s.NewIntVar(0, 3)
+		u2 := s.NewIntVar(0, 3)
+		views := []engine.IntVar{u0.ScaleBy(2), u1.ScaleBy(2), u2.ScaleBy(2).OffsetBy(-2)}
+		if err := s.AddPropagator(NewAllDifferent(views)); err != nil {
+			t.Fatal(err)
+		}
+
+		wantCount := 0
+		for v0 := int32(0); v0 <= 3; v0++ {
+			for v1 := int32(0); v1 <= 3; v1++ {
+				for v2 := int32(0); v2 <= 3; v2++ {
+					a0, a1, a2 := 2*v0, 2*v1, 2*v2-2
+					if a0 != a1 && a0 != a2 && a1 != a2 {
+						wantCount++
+					}
+				}
+			}
+		}
+
+		gotCount := 0
+		s.SolveAll([]engine.IntVar{u0, u1, u2}, func(sol engine.Solution) bool {
+			gotCount++
+			a0, a1, a2 := sol.Value(views[0]), sol.Value(views[1]), sol.Value(views[2])
+			if a0 == a1 || a0 == a2 || a1 == a2 {
+				t.Fatalf("useCPIP=%v invalid scaled AllDiff solution: (%d, %d, %d)", useCPIP, a0, a1, a2)
+			}
+			return true
+		})
+		if gotCount != wantCount {
+			t.Fatalf("useCPIP=%v scaled AllDiff count = %d, want %d", useCPIP, gotCount, wantCount)
 		}
 	}
 }

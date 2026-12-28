@@ -816,26 +816,3 @@ func (a *assumptionState) onBacktrack(btLevel int) {
 	}
 	a.nextIdx = a.atLevel[btLevel-1] + 1
 }
-
-func resolveOptions(opts ...Options) Options {
-	if len(opts) == 0 {
-		return DefaultOptions
-	}
-	cfg := opts[0]
-	if cfg.VariableDecay <= 0 || cfg.VariableDecay >= 1 {
-		cfg.VariableDecay = DefaultOptions.VariableDecay
-	}
-	if cfg.NogoodDecay <= 0 || cfg.NogoodDecay >= 1 {
-		cfg.NogoodDecay = DefaultOptions.NogoodDecay
-	}
-	if cfg.ConflictBeforeReduce == 0 {
-		cfg.ConflictBeforeReduce = DefaultOptions.ConflictBeforeReduce
-	}
-	if cfg.ConflictBeforeReduceInc == 0 {
-		cfg.ConflictBeforeReduceInc = DefaultOptions.ConflictBeforeReduceInc
-	}
-	if cfg.InitialRestartConflicts == 0 {
-		cfg.InitialRestartConflicts = DefaultOptions.InitialRestartConflicts
-	}
-	return cfg
-}

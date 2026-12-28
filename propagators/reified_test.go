@@ -311,3 +311,52 @@ func TestBoolHelpersEmptyEdgeCases(t *testing.T) {
 		t.Fatalf("empty AddClause status=%v, want Unsatisfiable", st)
 	}
 }
+
+func TestReifiedEQSharedDomainDifferentScales(t *testing.T) {
+	// Test b <=> (2*u == u + 3) (holds iff u == 3) and b <=> (u == -u) (holds iff u == 0).
+	cases := []struct {
+		name     string
+		build    func(u engine.IntVar) (x, y engine.IntVar, off int32)
+		expected func(u int32) bool
+	}{
+		{
+			name:     "2u == u + 3",
+			build:    func(u engine.IntVar) (engine.IntVar, engine.IntVar, int32) { return u.ScaleBy(2), u, 3 },
+			expected: func(u int32) bool { return 2*u == u+3 },
+		},
+		{
+			name:     "u == -u",
+			build:    func(u engine.IntVar) (engine.IntVar, engine.IntVar, int32) { return u, u.Negate(), 0 },
+			expected: func(u int32) bool { return u == -u },
+		},
+	}
+
+	for _, tc := range cases {
+		for _, useCPIP := range []bool{false, true} {
+			opts := engine.DefaultOptions
+			opts.UseCPIP = useCPIP
+			s := engine.NewSolver(opts)
+			b := s.NewBoolVar()
+			u := s.NewIntVar(-3, 5)
+			x, y, off := tc.build(u)
+			if err := AddReifiedEQ(s, b, x, y, off); err != nil {
+				t.Fatal(err)
+			}
+
+			gotCount := 0
+			s.SolveAll([]engine.IntVar{b.IntVar(), u}, func(sol engine.Solution) bool {
+				gotCount++
+				uv := sol.Value(u)
+				bv := sol.BoolValue(b)
+				if bv != tc.expected(uv) {
+					t.Fatalf("%s useCPIP=%v invalid solution: u=%d b=%v", tc.name, useCPIP, uv, bv)
+				}
+				return true
+			})
+			// Exactly one valid b for each of the 9 values of u in [-3, 5].
+			if gotCount != 9 {
+				t.Fatalf("%s useCPIP=%v count=%d, want 9", tc.name, useCPIP, gotCount)
+			}
+		}
+	}
+}

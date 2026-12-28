@@ -1,6 +1,10 @@
 package propagators
 
-import "github.com/rhartert/yacs/engine"
+import (
+	"slices"
+
+	"github.com/rhartert/yacs/engine"
+)
 
 // NotEqual enforces x != y by forward checking: whenever either variable is
 // assigned to v, v is removed from the other variable with reason [assigned == v].
@@ -13,12 +17,10 @@ type NotEqual struct {
 
 // NewNotEqual creates a binary disequality propagator enforcing x != y.
 func NewNotEqual(x, y engine.IntVar) *NotEqual {
-	sameView := (x.IsConst() && y.IsConst()) ||
-		(!x.IsConst() && !y.IsConst() && x.ID == y.ID && x.Scale == y.Scale)
 	return &NotEqual{
 		x:        x,
 		y:        y,
-		sameView: sameView,
+		sameView: sameAffineBasis(x, y),
 	}
 }
 
@@ -77,11 +79,15 @@ func (p *NotEqual) Propagate(ctx *engine.PropagationContext) bool {
 //     [y >= u + 1] with lifted reason [y >= l] ∧ ∧_{x ∈ H} (x >= l ∧ x <= u)
 //     (and symmetrically [y <= l - 1] on the negated-interval upper-bound pass).
 type AllDifferent struct {
-	vars []engine.IntVar
+	vars         []engine.IntVar
+	hasDuplicate bool
+
+	// Reversible sparse-set partition: unfixed[0:fixedCount] holds already-propagated
+	// assigned variable indices; unfixed[fixedCount:n] holds active variables.
+	unfixed    []int
+	fixedCount engine.TrailedInt
 
 	// Reusable scratch buffers for zero steady-state allocations.
-	fcQueue     []int
-	fcQueued    engine.ResetSet
 	lbs         []int64
 	ubs         []int64
 	minSorted   []int
@@ -89,9 +95,9 @@ type AllDifferent struct {
 	bounds      []int64
 	minRank     []int
 	maxRank     []int
-	t           []int
-	h           []int
-	d           []int64
+	t           []int   // critical-region union-find (leftmost rank of saturated bucket chain)
+	h           []int   // Hall-interval union-find (rightmost rank of covering Hall interval)
+	d           []int64 // remaining free value slots per bucket
 	conflictIdx []int
 	reasonBuf   []engine.Predicate
 }
@@ -115,13 +121,26 @@ func (p *AllDifferent) Init(ctx *engine.InitContext) error {
 		return nil
 	}
 
+	// Detect identical views (x_i == x_j structurally) for immediate root UNSAT.
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			if sameAffineBasis(p.vars[i], p.vars[j]) && p.vars[i].Offset == p.vars[j].Offset {
+				p.hasDuplicate = true
+				return nil
+			}
+		}
+	}
+
 	for _, v := range p.vars {
 		ctx.WatchBounds(v)
 		ctx.WatchAssign(v)
 	}
 
-	p.fcQueue = make([]int, 0, n)
-	p.fcQueued = engine.NewResetSet(n)
+	p.unfixed = make([]int, n)
+	for i := range n {
+		p.unfixed[i] = i
+	}
+	p.fixedCount = engine.NewTrailedInt(ctx.Trail(), 0)
 	if n >= 3 {
 		maxBounds := 2*n + 2
 		p.lbs = make([]int64, n)
@@ -140,17 +159,21 @@ func (p *AllDifferent) Init(ctx *engine.InitContext) error {
 	return nil
 }
 
-// Propagate runs cascading forward checking followed by lower- and upper-bound
-// Hall-interval filtering.
+// Propagate runs incremental cascading forward checking followed by lower- and
+// upper-bound Hall-interval filtering whenever at least two variables remain unfixed.
 func (p *AllDifferent) Propagate(ctx *engine.PropagationContext) bool {
+	if p.hasDuplicate {
+		return ctx.Conflict(nil)
+	}
 	n := len(p.vars)
 	if n <= 1 {
 		return true
 	}
-	if !p.propagateForwardChecking(ctx) {
+	remaining, ok := p.propagateForwardChecking(ctx)
+	if !ok {
 		return false
 	}
-	if n < 3 {
+	if n < 3 || remaining <= 1 {
 		return true
 	}
 	if !p.filterHallBounds(ctx, false) {
@@ -159,38 +182,48 @@ func (p *AllDifferent) Propagate(ctx *engine.PropagationContext) bool {
 	return p.filterHallBounds(ctx, true)
 }
 
-// propagateForwardChecking removes each assigned variable's value from all peers,
-// cascading immediately whenever a removal fixes another variable.
-func (p *AllDifferent) propagateForwardChecking(ctx *engine.PropagationContext) bool {
-	p.fcQueue = p.fcQueue[:0]
-	p.fcQueued.Clear()
+// propagateForwardChecking partitions newly assigned variables out of
+// unfixed[fixedCount:n], removes each fixed value from all later peers in
+// unfixed (cascading immediately when a peer becomes assigned), and commits the
+// updated fixedCount on the reversible trail. Returns remaining unfixed count.
+func (p *AllDifferent) propagateForwardChecking(ctx *engine.PropagationContext) (int, bool) {
+	n := len(p.vars)
+	fc := p.fixedCount.Value()
+	queueEnd := fc
 
-	for i, v := range p.vars {
-		if ctx.IsAssigned(v) {
-			p.fcQueued.Add(i)
-			p.fcQueue = append(p.fcQueue, i)
+	for k := fc; k < n; k++ {
+		if ctx.IsAssigned(p.vars[p.unfixed[k]]) {
+			p.unfixed[queueEnd], p.unfixed[k] = p.unfixed[k], p.unfixed[queueEnd]
+			queueEnd++
 		}
 	}
 
-	for head := 0; head < len(p.fcQueue); head++ {
-		i := p.fcQueue[head]
+	for head := fc; head < queueEnd; head++ {
+		i := p.unfixed[head]
 		val := ctx.Value(p.vars[i])
 		p.reasonBuf = append(p.reasonBuf[:0], p.vars[i].EQ(val))
 
-		for j, peer := range p.vars {
-			if j == i || !ctx.Contains(peer, val) {
-				continue
+		for j := head + 1; j < n; j++ {
+			peerIdx := p.unfixed[j]
+			peer := p.vars[peerIdx]
+			if ctx.Contains(peer, val) {
+				if !ctx.Post(peer.NE(val), p.reasonBuf) {
+					return 0, false
+				}
 			}
-			if !ctx.Post(peer.NE(val), p.reasonBuf) {
-				return false
-			}
-			if ctx.IsAssigned(peer) && !p.fcQueued.Contains(j) {
-				p.fcQueued.Add(j)
-				p.fcQueue = append(p.fcQueue, j)
+			// Always promote newly assigned peers even when !Contains(peer, val):
+			// distinct views sharing a DomainID (e.g. x and x+1) can assign together.
+			if j >= queueEnd && ctx.IsAssigned(peer) {
+				p.unfixed[queueEnd], p.unfixed[j] = p.unfixed[j], p.unfixed[queueEnd]
+				queueEnd++
 			}
 		}
 	}
-	return true
+
+	if queueEnd > fc {
+		p.fixedCount.Set(queueEnd)
+	}
+	return n - queueEnd, true
 }
 
 // filterHallBounds runs one Lopez-Ortiz et al. (2003) sweep to tighten lower
@@ -237,9 +270,10 @@ func (p *AllDifferent) filterHallBounds(ctx *engine.PropagationContext, negate b
 		vi := p.maxSorted[pos]
 		x := p.minRank[vi]
 		y := p.maxRank[vi]
+
+		// 1. Allocate one value slot for vi and detect Hall overload.
 		z := pathMax(p.t, x+1)
 		j := p.t[z]
-
 		p.d[z]--
 		if p.d[z] == 0 {
 			p.t[z] = z + 1
@@ -252,6 +286,7 @@ func (p *AllDifferent) filterHallBounds(ctx *engine.PropagationContext, negate b
 			return p.reportHallConflict(ctx, pos, p.bounds[j], p.bounds[y]-1, negate)
 		}
 
+		// 2. If vi's lower bound falls inside a prior Hall interval, prune past it.
 		if p.h[x] > x {
 			w := pathMax(p.h, p.h[x])
 			hallLo := p.bounds[p.h[w]+1]
@@ -262,6 +297,7 @@ func (p *AllDifferent) filterHallBounds(ctx *engine.PropagationContext, negate b
 			}
 		}
 
+		// 3. Record newly saturated Hall interval [bounds[j], bounds[y]-1].
 		if p.d[z] == p.bounds[z]-p.bounds[y] {
 			pathSet(p.h, p.h[y], j-1, y)
 			p.h[y] = j - 1
@@ -276,47 +312,23 @@ func (p *AllDifferent) buildBoundRanks() int {
 	n := len(p.vars)
 	p.bounds = p.bounds[:1] // reserve index 0 for sentinel
 	i, j := 0, 0
-	var last int64
-	hasLast := false
 
 	for i < n && j < n {
 		loVal := p.lbs[p.minSorted[i]]
 		hiVal := p.ubs[p.maxSorted[j]] + 1
 		if loVal <= hiVal {
-			if !hasLast || loVal != last {
-				p.bounds = append(p.bounds, loVal)
-				last = loVal
-				hasLast = true
-			}
-			p.minRank[p.minSorted[i]] = len(p.bounds) - 1
+			p.minRank[p.minSorted[i]] = p.pushBoundRank(loVal)
 			i++
 		} else {
-			if !hasLast || hiVal != last {
-				p.bounds = append(p.bounds, hiVal)
-				last = hiVal
-				hasLast = true
-			}
-			p.maxRank[p.maxSorted[j]] = len(p.bounds) - 1
+			p.maxRank[p.maxSorted[j]] = p.pushBoundRank(hiVal)
 			j++
 		}
 	}
 	for ; i < n; i++ {
-		loVal := p.lbs[p.minSorted[i]]
-		if !hasLast || loVal != last {
-			p.bounds = append(p.bounds, loVal)
-			last = loVal
-			hasLast = true
-		}
-		p.minRank[p.minSorted[i]] = len(p.bounds) - 1
+		p.minRank[p.minSorted[i]] = p.pushBoundRank(p.lbs[p.minSorted[i]])
 	}
 	for ; j < n; j++ {
-		hiVal := p.ubs[p.maxSorted[j]] + 1
-		if !hasLast || hiVal != last {
-			p.bounds = append(p.bounds, hiVal)
-			last = hiVal
-			hasLast = true
-		}
-		p.maxRank[p.maxSorted[j]] = len(p.bounds) - 1
+		p.maxRank[p.maxSorted[j]] = p.pushBoundRank(p.ubs[p.maxSorted[j]] + 1)
 	}
 
 	nb := len(p.bounds) - 1
@@ -325,8 +337,16 @@ func (p *AllDifferent) buildBoundRanks() int {
 	return nb
 }
 
+func (p *AllDifferent) pushBoundRank(val int64) int {
+	if len(p.bounds) == 1 || p.bounds[len(p.bounds)-1] != val {
+		p.bounds = append(p.bounds, val)
+	}
+	return len(p.bounds) - 1
+}
+
 // postHallPruning tightens p.vars[vi] past the Hall interval [hallLo, hallHi]
 // (in working coordinates) with lifted explanation [y >= l] ∧ ∧_{x ∈ H} (x ∈ [l, u]).
+// Relies on p.maxSorted being ordered by ascending ubs to stop once ubs[vk] > hallHi.
 func (p *AllDifferent) postHallPruning(
 	ctx *engine.PropagationContext,
 	vi, pos int,
@@ -387,7 +407,8 @@ func (p *AllDifferent) reportHallConflict(
 			cands = append(cands, vk)
 		}
 	}
-	sortIndicesDesc(cands, p.lbs)
+	sortIndicesAsc(cands, p.lbs)
+	slices.Reverse(cands)
 
 	limit := len(cands)
 	curLo := hallLo
@@ -480,49 +501,6 @@ func siftDownAsc(idx []int, keys []int64, root, end int) {
 			child++
 		}
 		if keys[idx[root]] >= keys[idx[child]] {
-			return
-		}
-		idx[root], idx[child] = idx[child], idx[root]
-		root = child
-	}
-}
-
-// sortIndicesDesc sorts idx in place by descending keys[idx[k]] with zero allocations.
-func sortIndicesDesc(idx []int, keys []int64) {
-	n := len(idx)
-	if n <= 16 {
-		for i := 1; i < n; i++ {
-			v := idx[i]
-			kv := keys[v]
-			j := i - 1
-			for j >= 0 && keys[idx[j]] < kv {
-				idx[j+1] = idx[j]
-				j--
-			}
-			idx[j+1] = v
-		}
-		return
-	}
-
-	for start := n/2 - 1; start >= 0; start-- {
-		siftDownDesc(idx, keys, start, n)
-	}
-	for end := n - 1; end > 0; end-- {
-		idx[0], idx[end] = idx[end], idx[0]
-		siftDownDesc(idx, keys, 0, end)
-	}
-}
-
-func siftDownDesc(idx []int, keys []int64, root, end int) {
-	for {
-		child := 2*root + 1
-		if child >= end {
-			return
-		}
-		if child+1 < end && keys[idx[child+1]] < keys[idx[child]] {
-			child++
-		}
-		if keys[idx[root]] <= keys[idx[child]] {
 			return
 		}
 		idx[root], idx[child] = idx[child], idx[root]

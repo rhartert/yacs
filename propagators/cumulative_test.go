@@ -415,12 +415,9 @@ func TestTimeTableGHSMiniRCPSPOptimum(t *testing.T) {
 				t.Fatalf("useCPIP=%v violated precedence %v: %v", useCPIP, e, gotStarts)
 			}
 		}
-		// Optimal makespan: T1 runs [0,2) (dem 3), T0 runs [2,5) (dem 2) + T3 runs [2,4) (dem 2) -> total 4;
-		// then T2 runs [5,9) (dem 2) + T4 runs [5,8) (dem 2) -> total 4! Makespan = 9!
-		// Wait: can we beat 9? T0+T1 need 5 units sequentially (2+3=5 > 4), so min(start_T2, start_T4) >= 3
-		// if T0=[0,3), then T1=[3,5), T2=[3,7)? T1+T2=5>4! So T2 and T1 can't overlap:
-		// If T0=[0,3), T1=[3,5), T2=[5,9) (ms=9) or T1=[0,2), T0=[2,5), T2=[5,9) (ms=9)!
-		// Verify exact optimum is 9!
+		// Optimal makespan is 9: T1 (dem 3) cannot overlap T0 or T2 (each dem 2, cap 4),
+		// and T0 precedes T2, so T0, T1, T2 require at least 3 + 2 + 4 = 9 time units
+		// (achieved by T1=[0,2), T0=[2,5), T3=[2,4), T2=[5,9), T4=[5,8)).
 		if got := sol.Value(makespan); got != 9 {
 			t.Fatalf("useCPIP=%v RCPSP makespan = %d, want 9 (starts=%v)", useCPIP, got, gotStarts)
 		}
@@ -438,6 +435,121 @@ func TestTimeTableGHSZeroAllocSort(t *testing.T) {
 		})
 		if allocs != 0 {
 			t.Fatalf("n=%d sortSweepEvents allocated %.1f times/run, want 0", n, allocs)
+		}
+	}
+}
+
+func TestTimeTableGHSWideMandatoryPartSingleStepJump(t *testing.T) {
+	// Task A occupies [0, 500_000_000) mandatorily (demand 2, cap 2).
+	// Task B has duration 1 over [0, 500_000_000] (demand 1): must jump in O(1)
+	// directly to 500_000_000 (LB pass), and symmetrically for Task C over
+	// [-1, 499_999_999] must jump in O(1) directly to -1 (UB pass).
+	const wide int32 = 500_000_000
+
+	s := engine.NewSolver()
+	sA := s.NewIntVar(0, 0)
+	sB := s.NewIntVar(0, wide)
+	sC := s.NewIntVar(-1, wide-1)
+
+	err := s.AddPropagator(NewTimeTableGHS([]Task{
+		{Start: sA, Duration: wide, Demand: engine.ConstVar(2)},
+		{Start: sB, Duration: 1, Demand: engine.ConstVar(1)},
+		{Start: sC, Duration: 1, Demand: engine.ConstVar(1)},
+	}, engine.ConstVar(2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := s.Solve(); st != engine.Satisfiable {
+		t.Fatalf("wide single-step jump solve = %v, want Satisfiable", st)
+	}
+	if s.Value(sB) != wide {
+		t.Fatalf("sB = %d, want %d", s.Value(sB), wide)
+	}
+	if s.Value(sC) != -1 {
+		t.Fatalf("sC = %d, want -1", s.Value(sC))
+	}
+	// Verify O(1) propagations rather than O(wide) steps.
+	if props := s.Statistics().Propagations; props > 20 {
+		t.Fatalf("expected O(1) propagations for wide rectangle jump, got %d", props)
+	}
+}
+
+func TestTimeTableGHSSingleTaskDemandAndScaledVars(t *testing.T) {
+	// 1. Single-task demand overload without any mandatory part -> root UNSAT with 0 decisions.
+	s1 := engine.NewSolver()
+	st1 := s1.NewIntVar(0, engine.MaxVal)
+	if err := s1.AddPropagator(NewTimeTableGHS([]Task{
+		{Start: st1, Duration: 1, Demand: engine.ConstVar(5)},
+	}, engine.ConstVar(3))); err != nil {
+		t.Fatal(err)
+	}
+	if st := s1.Solve(); st != engine.Unsatisfiable {
+		t.Fatalf("single-task overload status = %v, want Unsatisfiable", st)
+	}
+	if d := s1.Statistics().Decisions; d != 0 {
+		t.Fatalf("expected 0 decisions on root single-task overload, got %d", d)
+	}
+
+	// 2. Single-task demand tightens lb(capacity) >= dem without any mandatory part.
+	s2 := engine.NewSolver()
+	st2 := s2.NewIntVar(0, engine.MaxVal)
+	cap2 := s2.NewIntVar(0, 10)
+	if err := s2.AddPropagator(NewTimeTableGHS([]Task{
+		{Start: st2, Duration: 1, Demand: engine.ConstVar(6)},
+	}, cap2)); err != nil {
+		t.Fatal(err)
+	}
+	if st := s2.Minimize(cap2, nil); st != engine.Satisfiable || s2.Value(cap2) != 6 {
+		t.Fatalf("no-MP capacity tightening: status=%v cap=%d, want SAT 6", st, s2.Value(cap2))
+	}
+
+	// 3. Variable Demand and Capacity with |Scale| > 1 checked against brute-force oracle.
+	for _, useCPIP := range []bool{false, true} {
+		opts := engine.DefaultOptions
+		opts.UseCPIP = useCPIP
+		s := engine.NewSolver(opts)
+		t0 := s.NewIntVar(0, 2)
+		t1 := s.NewIntVar(0, 2)
+		d0Raw := s.NewIntVar(1, 2) // Demand = 2*d0Raw in {2, 4}
+		cRaw := s.NewIntVar(1, 3)  // Capacity = 2*cRaw in {2, 4, 6}
+		tasks := []Task{
+			{Start: t0, Duration: 2, Demand: d0Raw.ScaleBy(2)},
+			{Start: t1, Duration: 2, Demand: engine.ConstVar(2)},
+		}
+		if err := s.AddPropagator(NewTimeTableGHS(tasks, cRaw.ScaleBy(2))); err != nil {
+			t.Fatal(err)
+		}
+
+		// Brute-force count over (t0, t1, d0Raw, cRaw).
+		wantCount := 0
+		for v0 := int32(0); v0 <= 2; v0++ {
+			for v1 := int32(0); v1 <= 2; v1++ {
+				for vd := int32(1); vd <= 2; vd++ {
+					for vc := int32(1); vc <= 3; vc++ {
+						if checkCumulativeSchedule([]int32{v0, v1}, []int32{2, 2}, []int32{2 * vd, 2}, 2*vc) {
+							wantCount++
+						}
+					}
+				}
+			}
+		}
+
+		gotCount := 0
+		vars := []engine.IntVar{t0, t1, d0Raw, cRaw}
+		s.SolveAll(vars, func(sol engine.Solution) bool {
+			gotCount++
+			if !checkCumulativeSchedule(
+				[]int32{sol.Value(t0), sol.Value(t1)},
+				[]int32{2, 2},
+				[]int32{2 * sol.Value(d0Raw), 2},
+				2*sol.Value(cRaw),
+			) {
+				t.Fatalf("useCPIP=%v invalid scaled cumulative solution", useCPIP)
+			}
+			return true
+		})
+		if gotCount != wantCount {
+			t.Fatalf("useCPIP=%v scaled demand/cap count = %d, want %d", useCPIP, gotCount, wantCount)
 		}
 	}
 }

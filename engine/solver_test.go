@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math/rand/v2"
+	"slices"
 	"testing"
 )
 
@@ -652,6 +653,170 @@ func TestSolverMaximizeAffineObjectivePastMaxVal(t *testing.T) {
 	want := 2 * MaxVal
 	if got := s.Value(obj); got != want {
 		t.Fatalf("Maximize(2*x) = %d, want %d", got, want)
+	}
+}
+
+func TestSolverDisableRestartsFixedSearchOrder(t *testing.T) {
+	t.Run("zero_restarts_php", func(t *testing.T) {
+		opts := DefaultOptions
+		opts.DisableRestarts = true
+		opts.InitialRestartConflicts = 2
+		opts.RestartConflictsInc = 2
+		s := NewSolver(opts)
+
+		pigeons := make([]IntVar, 5)
+		for i := range pigeons {
+			pigeons[i] = s.NewIntVar(0, 3)
+		}
+		for i := range pigeons {
+			for j := i + 1; j < len(pigeons); j++ {
+				if err := s.AddPropagator(&testNotEqualProp{x: pigeons[i], y: pigeons[j]}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if st := s.Solve(); st != Unsatisfiable {
+			t.Fatalf("PHP(5,4) = %s, want unsatisfiable", st)
+		}
+		stats := s.Statistics()
+		if stats.Restarts != 0 {
+			t.Fatalf("Restarts = %d, want 0", stats.Restarts)
+		}
+		if stats.Conflicts <= 20 {
+			t.Fatalf("expected > 20 conflicts to exercise disabled restarts, got %d", stats.Conflicts)
+		}
+	})
+
+	edges := [][2]int{{0, 1}, {1, 2}, {2, 3}, {3, 4}, {0, 2}, {1, 3}}
+	const numVars = 5
+	const domMax = 3
+	const sumRHS = 8
+
+	var oracleAll [][numVars]int32
+	var cur [numVars]int32
+	var dfs func(idx int, sum int32)
+	dfs = func(idx int, sum int32) {
+		if idx == numVars {
+			if sum <= sumRHS {
+				oracleAll = append(oracleAll, cur)
+			}
+			return
+		}
+		for v := int32(0); v <= domMax; v++ {
+			ok := sum+v <= sumRHS
+			for _, e := range edges {
+				if e[1] == idx && e[0] < idx && cur[e[0]] == v {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+			cur[idx] = v
+			dfs(idx+1, sum+v)
+		}
+	}
+	dfs(0, 0)
+	if len(oracleAll) == 0 {
+		t.Fatal("oracle found zero solutions")
+	}
+
+	type incumbent struct {
+		obj  int32
+		vals [numVars]int32
+	}
+	var oracleIncumbents []incumbent
+	best := int32(sumRHS + 1)
+	for _, sol := range oracleAll {
+		var sum int32
+		for _, v := range sol {
+			sum += v
+		}
+		if sum < best {
+			best = sum
+			oracleIncumbents = append(oracleIncumbents, incumbent{obj: sum, vals: sol})
+		}
+	}
+
+	buildModel := func(useCPIP bool) (*Solver, []IntVar) {
+		opts := DefaultOptions
+		opts.UseCPIP = useCPIP
+		opts.DisableRestarts = true
+		opts.InitialRestartConflicts = 2
+		opts.RestartConflictsInc = 2
+		opts.ConflictBeforeReduce = 8
+		opts.ConflictBeforeReduceInc = 8
+		s := NewSolver(opts)
+
+		vars := make([]IntVar, numVars)
+		for i := range vars {
+			vars[i] = s.NewIntVar(0, domMax)
+		}
+		for _, e := range edges {
+			if err := s.AddPropagator(&testNotEqualProp{x: vars[e[0]], y: vars[e[1]]}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.AddPropagator(&testSumLEProp{xs: vars, rhs: sumRHS}); err != nil {
+			t.Fatal(err)
+		}
+		s.SetBrancher(LexicographicBrancher(vars))
+		return s, vars
+	}
+
+	for _, useCPIP := range []bool{false, true} {
+		t.Run("solve_all_order", func(t *testing.T) {
+			s, vars := buildModel(useCPIP)
+			var got [][numVars]int32
+			st := s.SolveAll(vars, func(sol Solution) bool {
+				var row [numVars]int32
+				for i, v := range vars {
+					row[i] = sol.Value(v)
+				}
+				got = append(got, row)
+				return true
+			})
+			if st != Satisfiable {
+				t.Fatalf("useCPIP=%v SolveAll = %s, want satisfiable", useCPIP, st)
+			}
+			stats := s.Statistics()
+			if stats.Restarts != 0 || stats.Conflicts == 0 {
+				t.Fatalf("useCPIP=%v unexpected stats: restarts=%d conflicts=%d", useCPIP, stats.Restarts, stats.Conflicts)
+			}
+			if !slices.Equal(got, oracleAll) {
+				t.Fatalf("useCPIP=%v solution order mismatch:\ngot  (%d): %v\nwant (%d): %v",
+					useCPIP, len(got), got, len(oracleAll), oracleAll)
+			}
+		})
+
+		t.Run("minimize_incumbent_order", func(t *testing.T) {
+			s, vars := buildModel(useCPIP)
+			obj := s.NewIntVar(0, sumRHS)
+			sumTerms := append(slices.Clone(vars), obj.Negate())
+			if err := s.AddPropagator(&testSumLEProp{xs: sumTerms, rhs: 0}); err != nil {
+				t.Fatal(err)
+			}
+			var got []incumbent
+			st := s.Minimize(obj, func(sol Solution) {
+				var row [numVars]int32
+				for i, v := range vars {
+					row[i] = sol.Value(v)
+				}
+				got = append(got, incumbent{obj: sol.Value(obj), vals: row})
+			})
+			if st != Satisfiable {
+				t.Fatalf("useCPIP=%v Minimize = %s, want satisfiable", useCPIP, st)
+			}
+			stats := s.Statistics()
+			if stats.Restarts != 0 {
+				t.Fatalf("useCPIP=%v Restarts = %d, want 0", useCPIP, stats.Restarts)
+			}
+			if !slices.Equal(got, oracleIncumbents) {
+				t.Fatalf("useCPIP=%v incumbent order mismatch:\ngot:  %v\nwant: %v",
+					useCPIP, got, oracleIncumbents)
+			}
+		})
 	}
 }
 

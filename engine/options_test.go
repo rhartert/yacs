@@ -15,6 +15,9 @@ func TestDefaultOptionsAndResolveOptions(t *testing.T) {
 	if !DefaultOptions.UseCPIP {
 		t.Fatalf("expected DefaultOptions.UseCPIP to be true")
 	}
+	if DefaultOptions.DisableRestarts {
+		t.Fatalf("expected DefaultOptions.DisableRestarts to be false")
+	}
 	if DefaultOptions.ConflictBeforeReduce == 0 || DefaultOptions.ConflictBeforeReduceInc == 0 || DefaultOptions.InitialRestartConflicts == 0 {
 		t.Fatalf("expected positive budget defaults, got %+v", DefaultOptions)
 	}
@@ -40,8 +43,11 @@ func TestDefaultOptionsAndResolveOptions(t *testing.T) {
 		gotZero.InitialRestartConflicts != DefaultOptions.InitialRestartConflicts {
 		t.Fatalf("resolveOptions(Options{}) did not fill defaults: %+v", gotZero)
 	}
-	if gotZero.RestartConflictsInc != 0 || gotZero.PhaseSaving || gotZero.UseCPIP {
+	if gotZero.RestartConflictsInc != 0 || gotZero.PhaseSaving || gotZero.UseCPIP || gotZero.DisableRestarts {
 		t.Fatalf("resolveOptions(Options{}) overwrote explicit zero/false fields: %+v", gotZero)
+	}
+	if !resolveOptions(Options{DisableRestarts: true}).DisableRestarts {
+		t.Fatalf("resolveOptions did not preserve DisableRestarts=true")
 	}
 
 	// Valid custom fields are preserved untouched.

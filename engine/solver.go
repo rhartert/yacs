@@ -595,7 +595,7 @@ func (s *Solver) maybeReduceDB() {
 }
 
 func (s *Solver) maybeRestart(assumpLevels int) {
-	if s.stats.Conflicts < s.nextRestart || s.assignments.DecisionLevel() <= assumpLevels {
+	if s.opts.DisableRestarts || s.stats.Conflicts < s.nextRestart || s.assignments.DecisionLevel() <= assumpLevels {
 		return
 	}
 	s.backtrackTo(assumpLevels)

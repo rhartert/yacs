@@ -19,18 +19,19 @@ type Task struct {
 //
 //	∀ t ∈ Z: Σ_{i : start_i <= t < start_i + dur_i} demand_i <= capacity
 //
-// using the Gay-Hartert-Schaus sweep-line mandatory-part profile with big-step
-// pointwise lifted explanations:
+// using the Gay-Hartert-Schaus sweep-line mandatory-part profile with O(1)
+// lifted interval explanations:
 //
 //   - A task i has a mandatory part [lst_i, earliestEnd_i) whenever dur_i > 0,
 //     dem_i > 0, and lst_i = ub(start_i) < lb(start_i) + dur_i = earliestEnd_i.
 //   - At any overloaded time point t, task j covering t is explained by the
 //     pointwise lifted window [start_j <= t] ∧ [start_j >= t - dur_j + 1]
 //     (plus lifted demand and capacity bounds when non-constant).
-//   - Big-step lower-bound filtering jumps across an overloaded profile rectangle
-//     [r.start, r.end) in steps of up to dur_i using t = min(r.end-1, est+dur_i-1)
-//     to post [start_i >= t+1] explained at t (and symmetrically right-to-left
-//     using t = max(r.start, lst) to post [start_i <= t-dur_i]).
+//   - Lower-bound filtering jumps directly past each overloaded profile
+//     rectangle [r.start, r.end) in a single O(1) step, posting [start_i >= r.end]
+//     explained over [lo, hi) = [min(r.end-1, est+dur_i-1), r.end) where every
+//     covering task j occupies all of [lo, hi) (and symmetrically right-to-left
+//     posting [start_i <= r.start-dur_i] explained over [r.start, max(r.start, lst)+1)).
 type TimeTableGHS struct {
 	tasks    []Task
 	capacity engine.IntVar
@@ -122,8 +123,9 @@ func (p *TimeTableGHS) Init(ctx *engine.InitContext) error {
 	return nil
 }
 
-// Propagate builds the mandatory-part profile, checks/tightens capacity, and
-// runs left-to-right and right-to-left big-step filtering on task starts.
+// Propagate checks single-task demand bounds, builds the mandatory-part profile,
+// checks/tightens peak capacity, and runs left-to-right and right-to-left O(1)
+// interval-jump filtering on task starts.
 func (p *TimeTableGHS) Propagate(ctx *engine.PropagationContext) bool {
 	if ctx.LowerBound(p.capacity) < 0 {
 		if !ctx.Post(varGE64(p.capacity, 0), nil) {
@@ -349,7 +351,7 @@ func (p *TimeTableGHS) filterUpperBounds(ctx *engine.PropagationContext, maxHeig
 // buildOverloadReason builds a minimal pointwise conflict explanation at time t
 // where a prefix of mandatory parts covering t already sums above ubCap.
 func (p *TimeTableGHS) buildOverloadReason(t, ubCap int64) []engine.Predicate {
-	cover, sumDem := p.collectCoveringSubset(-1, t, ubCap)
+	cover, sumDem := p.collectCoveringSubset(excludeNone, t, ubCap)
 	slack := sumDem - ubCap - 1
 
 	buf := p.reasonBuf[:0]

@@ -1,0 +1,22 @@
+{
+    "horizon": 4,
+    "tasks": [
+        {
+            "duration": 2,
+            "demands": [1]
+        },
+        {
+            "duration": 2,
+            "demands": [1]
+        },
+        {
+            "duration": 2,
+            "demands": [2]
+        }
+    ],
+    "resources": [
+        {
+            "capacity": 2
+        }
+    ]
+}

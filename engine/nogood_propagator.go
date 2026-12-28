@@ -1,12 +1,8 @@
 package engine
 
-import "slices"
-
-const (
-	coreLBDThreshold         uint32  = 5
-	smallInteriorRangeLimit  int64   = 64
-	activityRescaleThreshold float64 = 1e100
-	activityRescaleFactor    float64 = 1e-100
+import (
+	"cmp"
+	"slices"
 )
 
 // NogoodPropagator is the priority-0 CP-native nogood propagator implementing
@@ -16,8 +12,17 @@ const (
 // Each nogood is a conjunction p_0 ∧ p_1 ∧ ... ∧ p_{k-1} → ⊥: it is satisfied
 // whenever any p_i is false, and conflicts when all p_i are true. Watch lists
 // are indexed directly by PredicateID from Assignments.Tracker().
+//
+// Generalized two-watch invariant:
+//   - Multi-variable nogoods watch preds[0] and preds[1] on two distinct
+//     variables whenever at least two non-true variables exist.
+//   - Once all predicates on variables != x = preds[0].Domain() are true,
+//     Extended Nogood Propagation runs over the single-variable subset S_x.
+//   - If S_x leaves a wide interior forbidden range (> 64) unpruned, both
+//     watches migrate onto two Unknown predicates of x so the nogood wakes
+//     whenever either side of the range becomes active.
 type NogoodPropagator struct {
-	nogoods   []*nogood
+	nogoods   []nogood
 	permanent []uint32
 	cores     []uint32
 	locals    []uint32
@@ -31,29 +36,29 @@ type NogoodPropagator struct {
 	totalCoreLBD  uint64
 
 	// Reusable scratch buffers to keep propagation and DB reduction allocation-free.
-	pendingBuf  []PredicateID
-	sxBuf       []Predicate
-	sotherBuf   []Predicate
-	exclBuf     []int32
-	reasonBuf   []Predicate
-	conflictBuf []Predicate
-	lockedSet   ResetSet
+	pendingBuf    []PredicateID
+	varPredsBuf   []Predicate
+	otherPredsBuf []Predicate
+	exclValsBuf   []int32
+	reasonBuf     []Predicate
+	conflictBuf   []Predicate
+	lockedSet     ResetSet
 }
 
 type nogood struct {
-	preds     []Predicate
-	activity  float64
-	lbd       uint32
-	prevPos   uint32
-	learned   bool
-	core      bool
-	protected bool
-	deleted   bool
+	preds       []Predicate
+	activity    float64
+	lbd         uint32
+	watchCursor uint32 // circular scan cursor in preds[2:] for watch replacement
+	learned     bool
+	core        bool
+	protected   bool
+	deleted     bool
 }
 
 type nogoodWatch struct {
 	ngID  uint32
-	guard Predicate
+	guard Predicate // inline blocking literal; skips nogood lookup when already false
 }
 
 // NewNogoodPropagator creates an empty NogoodPropagator with the given
@@ -63,13 +68,13 @@ func NewNogoodPropagator(decay float64) *NogoodPropagator {
 		decay = DefaultOptions.NogoodDecay
 	}
 	return &NogoodPropagator{
-		nogoods:       make([]*nogood, 0, 128),
+		nogoods:       make([]nogood, 0, 128),
 		activityInc:   1.0,
 		activityDecay: decay,
 		pendingBuf:    make([]PredicateID, 0, 64),
-		sxBuf:         make([]Predicate, 0, 16),
-		sotherBuf:     make([]Predicate, 0, 32),
-		exclBuf:       make([]int32, 0, 16),
+		varPredsBuf:   make([]Predicate, 0, 16),
+		otherPredsBuf: make([]Predicate, 0, 32),
+		exclValsBuf:   make([]int32, 0, 16),
 		reasonBuf:     make([]Predicate, 0, 32),
 		conflictBuf:   make([]Predicate, 0, 32),
 	}
@@ -93,8 +98,8 @@ func (np *NogoodPropagator) AddPermanent(a *Assignments, preds []Predicate) bool
 	}
 
 	ngID := uint32(len(np.nogoods))
-	ng := &nogood{preds: clean, prevPos: 2}
-	np.nogoods = append(np.nogoods, ng)
+	np.nogoods = append(np.nogoods, nogood{preds: clean, watchCursor: 2})
+	ng := &np.nogoods[ngID]
 
 	if allSameDomain(clean) {
 		conflict, ok := np.propagateSingleVar(a, ngID)
@@ -102,10 +107,6 @@ func (np *NogoodPropagator) AddPermanent(a *Assignments, preds []Predicate) bool
 			ng.deleted = true
 			np.conflictBuf = append(np.conflictBuf[:0], conflict...)
 			return false
-		}
-		if a.DecisionLevel() == 0 && hasFalsePredicate(a, clean) {
-			ng.deleted = true
-			return true
 		}
 		if !np.finalizeInitialWatches(a, ngID) {
 			ng.deleted = true
@@ -148,13 +149,13 @@ func (np *NogoodPropagator) AddLearned(a *Assignments, preds []Predicate, lbd ui
 	placeLearnedWatches(a, owned)
 
 	ngID := uint32(len(np.nogoods))
-	ng := &nogood{
-		preds:   owned,
-		lbd:     lbd,
-		prevPos: 2,
-		learned: true,
-	}
-	np.nogoods = append(np.nogoods, ng)
+	np.nogoods = append(np.nogoods, nogood{
+		preds:       owned,
+		lbd:         lbd,
+		watchCursor: 2,
+		learned:     true,
+	})
+	ng := &np.nogoods[ngID]
 
 	if !np.propagateNewLearned(a, ngID) {
 		ng.deleted = true
@@ -204,7 +205,7 @@ func (np *NogoodPropagator) Propagate(a *Assignments) ([]Predicate, bool) {
 // ResolveReason expands a zero-copy NogoodReason reference by appending every
 // predicate of the referenced nogood except the propagated index to dst.
 func (np *NogoodPropagator) ResolveReason(ref ReasonRef, dst []Predicate) []Predicate {
-	ng := np.nogoods[ref.NogoodID()]
+	ng := &np.nogoods[ref.NogoodID()]
 	skip := int(ref.PropagatedIdx())
 	for i, p := range ng.preds {
 		if i != skip {
@@ -215,13 +216,14 @@ func (np *NogoodPropagator) ResolveReason(ref ReasonRef, dst []Predicate) []Pred
 }
 
 // ReduceDB promotes low-LBD local nogoods (LBD <= 5) into cores, locks all
-// nogoods currently referenced on a's trail, and deletes half of the lowest-
-// activity unlocked, unprotected local nogoods with LBD > 2 and length > 2.
+// nogoods currently referenced on a's trail, deletes half of the lowest-
+// activity unlocked, unprotected local nogoods with LBD > 2 and length > 2,
+// and purges deleted watches in a single linear pass.
 func (np *NogoodPropagator) ReduceDB(a *Assignments) {
 	// Step 1: Promote qualifying locals to cores and drop dead entries.
 	keptLocals := np.locals[:0]
 	for _, ngID := range np.locals {
-		ng := np.nogoods[ngID]
+		ng := &np.nogoods[ngID]
 		if ng.deleted {
 			continue
 		}
@@ -251,28 +253,19 @@ func (np *NogoodPropagator) ReduceDB(a *Assignments) {
 
 	// Step 3: Sort locals by ascending activity (break ties by higher LBD first).
 	slices.SortFunc(np.locals, func(idA, idB uint32) int {
-		aNG, bNG := np.nogoods[idA], np.nogoods[idB]
-		if aNG.activity < bNG.activity {
-			return -1
+		aNG, bNG := &np.nogoods[idA], &np.nogoods[idB]
+		if c := cmp.Compare(aNG.activity, bNG.activity); c != 0 {
+			return c
 		}
-		if aNG.activity > bNG.activity {
-			return 1
-		}
-		if aNG.lbd > bNG.lbd {
-			return -1
-		}
-		if aNG.lbd < bNG.lbd {
-			return 1
-		}
-		return 0
+		return cmp.Compare(bNG.lbd, aNG.lbd)
 	})
 
-	// Step 4: Delete up to half of locals, respecting locks and protection.
+	// Step 4: Mark up to half of locals deleted, respecting locks and protection.
 	target := len(np.locals) / 2
 	deleted := 0
 	survivors := np.locals[:0]
 	for _, ngID := range np.locals {
-		ng := np.nogoods[ngID]
+		ng := &np.nogoods[ngID]
 		if ng.protected {
 			ng.protected = false
 			survivors = append(survivors, ngID)
@@ -283,24 +276,33 @@ func (np *NogoodPropagator) ReduceDB(a *Assignments) {
 			ng.lbd > 2 &&
 			len(ng.preds) > 2
 		if canDelete {
-			np.deleteNogood(a, ngID)
+			np.markDeleted(ngID)
 			deleted++
 			continue
 		}
 		survivors = append(survivors, ngID)
 	}
 	np.locals = survivors
+
+	if deleted > 0 {
+		np.purgeDeletedWatches()
+	}
 }
 
-// SimplifyAtRoot removes root-satisfied nogoods and compacts away root-true
-// predicates from non-watched positions [2:] at decision level 0.
+// SimplifyAtRoot removes root-satisfied nogoods, compacts away root-true
+// predicates from non-watched positions [2:], and purges deleted watches once
+// in a single linear pass at decision level 0.
 func (np *NogoodPropagator) SimplifyAtRoot(a *Assignments) {
 	if a.DecisionLevel() != 0 {
 		return
 	}
-	np.permanent = np.simplifySliceAtRoot(a, np.permanent)
-	np.cores = np.simplifySliceAtRoot(a, np.cores)
-	np.locals = np.simplifySliceAtRoot(a, np.locals)
+	var delPerm, delCore, delLocal bool
+	np.permanent, delPerm = np.simplifySliceAtRoot(a, np.permanent)
+	np.cores, delCore = np.simplifySliceAtRoot(a, np.cores)
+	np.locals, delLocal = np.simplifySliceAtRoot(a, np.locals)
+	if delPerm || delCore || delLocal {
+		np.purgeDeletedWatches()
+	}
 }
 
 // DecayActivities scales the nogood activity increment by 1/decay.
@@ -341,6 +343,13 @@ func (np *NogoodPropagator) MeanCoreLBD() float64 {
 	return float64(np.totalCoreLBD) / float64(np.numCores)
 }
 
+const (
+	coreLBDThreshold         uint32  = 5
+	smallInteriorRangeLimit  int64   = 64
+	activityRescaleThreshold float64 = 1e100
+	activityRescaleFactor    float64 = 1e-100
+)
+
 // propagateWatchList processes all nogoods watching triggered predicate pid.
 func (np *NogoodPropagator) propagateWatchList(a *Assignments, pid PredicateID) ([]Predicate, bool) {
 	triggeredPred := a.Tracker().PredicateOf(pid)
@@ -355,7 +364,7 @@ func (np *NogoodPropagator) propagateWatchList(a *Assignments, pid PredicateID) 
 			continue
 		}
 
-		ng := np.nogoods[w.ngID]
+		ng := &np.nogoods[w.ngID]
 		if ng.deleted {
 			continue
 		}
@@ -396,9 +405,10 @@ func (np *NogoodPropagator) propagateWatchList(a *Assignments, pid PredicateID) 
 	return nil, true
 }
 
-// findWatchReplacement scans preds[2:] (circularly from ng.prevPos) for a false
-// predicate or an unknown predicate on a domain distinct from preds[0].Domain().
-// If none is found, hasOtherOnX reports whether any preds[2:] shares preds[0].Domain().
+// findWatchReplacement scans preds[2:] (circularly from ng.watchCursor) for a
+// false predicate or an unknown predicate on a domain distinct from
+// preds[0].Domain(). If none is found, hasOtherOnX reports whether any
+// preds[2:] shares preds[0].Domain().
 func (np *NogoodPropagator) findWatchReplacement(a *Assignments, ng *nogood) (idx int, found bool, hasOtherOnX bool) {
 	preds := ng.preds
 	n := len(preds)
@@ -407,7 +417,7 @@ func (np *NogoodPropagator) findWatchReplacement(a *Assignments, ng *nogood) (id
 	}
 
 	x := preds[0].Domain()
-	start := int(ng.prevPos)
+	start := int(ng.watchCursor)
 	if start < 2 || start >= n {
 		start = 2
 	}
@@ -420,7 +430,7 @@ func (np *NogoodPropagator) findWatchReplacement(a *Assignments, ng *nogood) (id
 		}
 		ev := a.Eval(preds[j])
 		if ev == TruthFalse {
-			ng.prevPos = uint32(j)
+			ng.watchCursor = uint32(j)
 			return j, true, false
 		}
 		if preds[j].Domain() == x {
@@ -428,7 +438,7 @@ func (np *NogoodPropagator) findWatchReplacement(a *Assignments, ng *nogood) (id
 			continue
 		}
 		if ev == TruthUnknown {
-			ng.prevPos = uint32(j)
+			ng.watchCursor = uint32(j)
 			return j, true, false
 		}
 	}
@@ -443,7 +453,7 @@ func (np *NogoodPropagator) propagateActiveNogood(
 	ngID uint32,
 	hasOtherOnX bool,
 ) (moved bool, conflict []Predicate, ok bool) {
-	ng := np.nogoods[ngID]
+	ng := &np.nogoods[ngID]
 	preds := ng.preds
 	x := preds[0].Domain()
 
@@ -456,11 +466,8 @@ func (np *NogoodPropagator) propagateActiveNogood(
 			np.conflictBuf = append(np.conflictBuf[:0], preds...)
 			return false, np.conflictBuf, false
 		}
-		postOK, lifted := a.Post(preds[0].Not(), NogoodReason(ngID, 0))
-		if !postOK {
-			return false, np.buildUnitConflict(ng, 0, lifted), false
-		}
-		return false, nil, true
+		conflict, propOK := np.postUnitNogood(a, ngID)
+		return false, conflict, propOK
 	}
 
 	// Extended Nogood Propagation: multiple predicates target x while all != x are true.
@@ -470,69 +477,34 @@ func (np *NogoodPropagator) propagateActiveNogood(
 	return np.restoreWatchesAfterExtended(a, ngID)
 }
 
-// propagateSingleVar performs Extended Nogood Propagation on x = preds[0].Domain()
-// assuming every predicate in ng.preds on variables != x is currently true.
+// propagateSingleVar partitions ng.preds into S_x (predicates on x = preds[0].Domain())
+// and S_other (all other variables, assumed currently true), summarizes the
+// forbidden domain subset of x, and enforces Extended Nogood Propagation.
 func (np *NogoodPropagator) propagateSingleVar(a *Assignments, ngID uint32) ([]Predicate, bool) {
-	ng := np.nogoods[ngID]
+	ng := &np.nogoods[ngID]
 	preds := ng.preds
 	x := preds[0].Domain()
 
-	np.sxBuf = np.sxBuf[:0]
-	np.sotherBuf = np.sotherBuf[:0]
+	np.varPredsBuf = np.varPredsBuf[:0]
+	np.otherPredsBuf = np.otherPredsBuf[:0]
 	for _, p := range preds {
 		if p.Domain() == x {
-			np.sxBuf = append(np.sxBuf, p)
+			np.varPredsBuf = append(np.varPredsBuf, p)
 		} else {
-			np.sotherBuf = append(np.sotherBuf, p)
+			np.otherPredsBuf = append(np.otherPredsBuf, p)
 		}
 	}
 
-	initLB := a.InitLowerBound(x)
-	initUB := a.InitUpperBound(x)
-	minForb := initLB
-	maxForb := initUB
-	np.exclBuf = np.exclBuf[:0]
-
-	for _, p := range np.sxBuf {
-		v := p.Value()
-		switch p.Kind() {
-		case PredGE:
-			if v > minForb {
-				minForb = v
-			}
-		case PredLE:
-			if v < maxForb {
-				maxForb = v
-			}
-		case PredEQ:
-			if v > minForb {
-				minForb = v
-			}
-			if v < maxForb {
-				maxForb = v
-			}
-		case PredNE:
-			np.exclBuf = append(np.exclBuf, v)
-		}
-	}
-
-	if minForb > maxForb {
+	fs, excl := summarizeForbiddenSet(a, x, np.varPredsBuf, np.exclValsBuf)
+	np.exclValsBuf = excl
+	if fs.minForb > fs.maxForb {
 		return nil, true
 	}
 
-	// Filter exclusions to [minForb, maxForb] (values outside are already implied).
-	keptExcl := np.exclBuf[:0]
-	for _, d := range np.exclBuf {
-		if d >= minForb && d <= maxForb && !containsInt32(keptExcl, d) {
-			keptExcl = append(keptExcl, d)
-		}
+	if len(np.exclValsBuf) == 0 {
+		return np.propagateWithoutExclusions(a, ng, x, fs.minForb, fs.maxForb)
 	}
-	np.exclBuf = keptExcl
-
-	if len(np.exclBuf) == 0 {
-		return np.propagateWithoutExclusions(a, ng, x, minForb, maxForb)
-	}
-	return np.propagateWithExclusions(a, ng, x, minForb, maxForb)
+	return np.propagateWithExclusions(a, ng, x, fs.minForb, fs.maxForb)
 }
 
 // propagateWithoutExclusions enforces S_other ∧ x ∈ [minForb, maxForb] → ⊥.
@@ -549,7 +521,7 @@ func (np *NogoodPropagator) propagateWithoutExclusions(
 		if ng.learned {
 			np.bumpNogood(ng)
 		}
-		np.conflictBuf = append(np.conflictBuf[:0], np.sotherBuf...)
+		np.conflictBuf = append(np.conflictBuf[:0], np.otherPredsBuf...)
 		if minForb > initLB {
 			np.conflictBuf = append(np.conflictBuf, PredLowerBound(x, minForb))
 		}
@@ -563,7 +535,7 @@ func (np *NogoodPropagator) propagateWithoutExclusions(
 		if maxForb < lb {
 			return nil, true
 		}
-		ref := np.pushBoundReason(a, np.sotherBuf, x, PredGE, minForb, minForb > initLB)
+		ref := np.pushBoundReason(a, np.otherPredsBuf, x, PredGE, minForb, minForb > initLB)
 		if ok, conflict := a.Post(PredLowerBound(x, maxForb+1), ref); !ok {
 			return np.recordConflict(ng, conflict), false
 		}
@@ -574,7 +546,7 @@ func (np *NogoodPropagator) propagateWithoutExclusions(
 		if minForb > ub {
 			return nil, true
 		}
-		ref := np.pushBoundReason(a, np.sotherBuf, x, PredLE, maxForb, maxForb < initUB)
+		ref := np.pushBoundReason(a, np.otherPredsBuf, x, PredLE, maxForb, maxForb < initUB)
 		if ok, conflict := a.Post(PredUpperBound(x, minForb-1), ref); !ok {
 			return np.recordConflict(ng, conflict), false
 		}
@@ -598,22 +570,24 @@ func (np *NogoodPropagator) propagateWithExclusions(
 ) ([]Predicate, bool) {
 	initLB, initUB := a.InitLowerBound(x), a.InitUpperBound(x)
 
-	// Lower-end tightening loop.
+	// Lower-end tightening loop: when lb lies inside a maximal contiguous
+	// forbidden run [dBelow+1, nextAllowed-1] bounded by exclusions (or interval
+	// endpoints), S_other ∧ [x >= dBelow+1] implies [x >= nextAllowed].
 	for {
 		lb := a.LowerBound(x)
-		if lb < minForb || lb > maxForb || containsInt32(np.exclBuf, lb) {
+		if lb < minForb || lb > maxForb || containsInt32(np.exclValsBuf, lb) {
 			break
 		}
 		nextAllowed := maxForb + 1
 		dBelow := minForb - 1
-		for _, d := range np.exclBuf {
+		for _, d := range np.exclValsBuf {
 			if d > lb && d < nextAllowed {
 				nextAllowed = d
 			} else if d < lb && d > dBelow {
 				dBelow = d
 			}
 		}
-		ref := np.pushBoundReason(a, np.sotherBuf, x, PredGE, dBelow+1, dBelow+1 > initLB)
+		ref := np.pushBoundReason(a, np.otherPredsBuf, x, PredGE, dBelow+1, dBelow+1 > initLB)
 		if ok, conflict := a.Post(PredLowerBound(x, nextAllowed), ref); !ok {
 			return np.recordConflict(ng, conflict), false
 		}
@@ -622,22 +596,22 @@ func (np *NogoodPropagator) propagateWithExclusions(
 		}
 	}
 
-	// Upper-end tightening loop (symmetric mirror).
+	// Upper-end tightening loop (symmetric mirror for maximal run [prevAllowed+1, dAbove-1]).
 	for {
 		ub := a.UpperBound(x)
-		if ub < minForb || ub > maxForb || containsInt32(np.exclBuf, ub) {
+		if ub < minForb || ub > maxForb || containsInt32(np.exclValsBuf, ub) {
 			break
 		}
 		prevAllowed := minForb - 1
 		dAbove := maxForb + 1
-		for _, d := range np.exclBuf {
+		for _, d := range np.exclValsBuf {
 			if d < ub && d > prevAllowed {
 				prevAllowed = d
 			} else if d > ub && d < dAbove {
 				dAbove = d
 			}
 		}
-		ref := np.pushBoundReason(a, np.sotherBuf, x, PredLE, dAbove-1, dAbove-1 < initUB)
+		ref := np.pushBoundReason(a, np.otherPredsBuf, x, PredLE, dAbove-1, dAbove-1 < initUB)
 		if ok, conflict := a.Post(PredUpperBound(x, prevAllowed), ref); !ok {
 			return np.recordConflict(ng, conflict), false
 		}
@@ -650,7 +624,7 @@ func (np *NogoodPropagator) propagateWithExclusions(
 	lo := max(minForb, a.LowerBound(x))
 	hi := min(maxForb, a.UpperBound(x))
 	if lo <= hi && int64(hi)-int64(lo) <= smallInteriorRangeLimit {
-		return np.punchInteriorHoles(a, ng, x, lo, hi, np.exclBuf)
+		return np.punchInteriorHoles(a, ng, x, lo, hi, np.exclValsBuf)
 	}
 	return nil, true
 }
@@ -669,7 +643,7 @@ func (np *NogoodPropagator) punchInteriorHoles(
 			continue
 		}
 		if !pushed {
-			sotherRef = a.Reasons().Push(np.sotherBuf)
+			sotherRef = a.Reasons().Push(np.otherPredsBuf)
 			pushed = true
 		}
 		if ok, conflict := a.Post(PredNotEqual(x, v), sotherRef); !ok {
@@ -686,7 +660,7 @@ func (np *NogoodPropagator) restoreWatchesAfterExtended(
 	a *Assignments,
 	ngID uint32,
 ) (moved bool, conflict []Predicate, ok bool) {
-	ng := np.nogoods[ngID]
+	ng := &np.nogoods[ngID]
 	preds := ng.preds
 
 	// If any non-watched predicate became false, move preds[1]'s watch there.
@@ -722,11 +696,8 @@ func (np *NogoodPropagator) restoreWatchesAfterExtended(
 			return true, nil, true
 		}
 		// preds[0] is the sole unknown predicate in the entire nogood.
-		postOK, lifted := a.Post(preds[0].Not(), NogoodReason(ngID, 0))
-		if !postOK {
-			return false, np.buildUnitConflict(ng, 0, lifted), false
-		}
-		return false, nil, true
+		conf, propOK := np.postUnitNogood(a, ngID)
+		return false, conf, propOK
 	}
 
 	// Both preds[0] and preds[1] are true.
@@ -744,11 +715,8 @@ func (np *NogoodPropagator) restoreWatchesAfterExtended(
 		np.removeWatch(a, oldP0, ngID)
 		preds[0], preds[u1] = preds[u1], preds[0]
 		np.addWatch(a, preds[0], ngID, preds[1])
-		postOK, lifted := a.Post(preds[0].Not(), NogoodReason(ngID, 0))
-		if !postOK {
-			return false, np.buildUnitConflict(ng, 0, lifted), false
-		}
-		return false, nil, true
+		conf, propOK := np.postUnitNogood(a, ngID)
+		return false, conf, propOK
 	}
 
 	// Zero unknowns and zero false predicates: all predicates are true.
@@ -763,7 +731,7 @@ func (np *NogoodPropagator) restoreWatchesAfterExtended(
 // before its watches are installed, ensuring preds[0] and preds[1] satisfy the
 // two-watch invariant upon return.
 func (np *NogoodPropagator) propagateNewLearned(a *Assignments, ngID uint32) bool {
-	ng := np.nogoods[ngID]
+	ng := &np.nogoods[ngID]
 	preds := ng.preds
 	x := preds[0].Domain()
 
@@ -781,10 +749,8 @@ func (np *NogoodPropagator) propagateNewLearned(a *Assignments, ngID uint32) boo
 			return false
 		}
 		if a.IsUnknown(preds[0]) {
-			if ok, lifted := a.Post(preds[0].Not(), NogoodReason(ngID, 0)); !ok {
-				np.buildUnitConflict(ng, 0, lifted)
-				return false
-			}
+			_, ok := np.postUnitNogood(a, ngID)
+			return ok
 		}
 		return true
 	}
@@ -798,7 +764,7 @@ func (np *NogoodPropagator) propagateNewLearned(a *Assignments, ngID uint32) boo
 // finalizeInitialWatches positions predicates at preds[0] and preds[1] before
 // watches are installed for a multi-predicate single-var or CPIP nogood.
 func (np *NogoodPropagator) finalizeInitialWatches(a *Assignments, ngID uint32) bool {
-	ng := np.nogoods[ngID]
+	ng := &np.nogoods[ngID]
 	preds := ng.preds
 
 	if a.IsFalse(preds[0]) || a.IsFalse(preds[1]) {
@@ -829,27 +795,29 @@ func (np *NogoodPropagator) finalizeInitialWatches(a *Assignments, ngID uint32) 
 		}
 	}
 
-	if a.IsUnknown(preds[0]) && a.IsUnknown(preds[1]) {
+	p0Unknown := a.IsUnknown(preds[0])
+	p1Unknown := a.IsUnknown(preds[1])
+	if p0Unknown && p1Unknown {
 		return true
 	}
-	if a.IsUnknown(preds[0]) && a.IsTrue(preds[1]) {
-		if ok, lifted := a.Post(preds[0].Not(), NogoodReason(ngID, 0)); !ok {
-			np.buildUnitConflict(ng, 0, lifted)
-			return false
+	if p0Unknown || p1Unknown {
+		if !p0Unknown {
+			preds[0], preds[1] = preds[1], preds[0]
 		}
-		return true
-	}
-	if a.IsTrue(preds[0]) && a.IsUnknown(preds[1]) {
-		preds[0], preds[1] = preds[1], preds[0]
-		if ok, lifted := a.Post(preds[0].Not(), NogoodReason(ngID, 0)); !ok {
-			np.buildUnitConflict(ng, 0, lifted)
-			return false
-		}
-		return true
+		_, ok := np.postUnitNogood(a, ngID)
+		return ok
 	}
 
 	np.conflictBuf = append(np.conflictBuf[:0], preds...)
 	return false
+}
+
+func (np *NogoodPropagator) postUnitNogood(a *Assignments, ngID uint32) ([]Predicate, bool) {
+	ng := &np.nogoods[ngID]
+	if ok, lifted := a.Post(ng.preds[0].Not(), NogoodReason(ngID, 0)); !ok {
+		return np.buildUnitConflict(ng, 0, lifted), false
+	}
+	return nil, true
 }
 
 func (np *NogoodPropagator) simplifyNewNogood(a *Assignments, preds []Predicate) ([]Predicate, bool) {
@@ -889,15 +857,17 @@ func (np *NogoodPropagator) simplifyNewNogood(a *Assignments, preds []Predicate)
 	return clean, false
 }
 
-func (np *NogoodPropagator) simplifySliceAtRoot(a *Assignments, ids []uint32) []uint32 {
+func (np *NogoodPropagator) simplifySliceAtRoot(a *Assignments, ids []uint32) ([]uint32, bool) {
 	kept := ids[:0]
+	anyDeleted := false
 	for _, ngID := range ids {
-		ng := np.nogoods[ngID]
+		ng := &np.nogoods[ngID]
 		if ng.deleted {
 			continue
 		}
 		if hasFalsePredicate(a, ng.preds) {
-			np.deleteNogood(a, ngID)
+			np.markDeleted(ngID)
+			anyDeleted = true
 			continue
 		}
 		// Compact away root-true predicates in non-watched positions [2:].
@@ -909,10 +879,10 @@ func (np *NogoodPropagator) simplifySliceAtRoot(a *Assignments, ids []uint32) []
 			}
 		}
 		ng.preds = ng.preds[:w]
-		ng.prevPos = 2
+		ng.watchCursor = 2
 		kept = append(kept, ngID)
 	}
-	return kept
+	return kept, anyDeleted
 }
 
 func (np *NogoodPropagator) addWatch(a *Assignments, p Predicate, ngID uint32, guard Predicate) {
@@ -921,9 +891,8 @@ func (np *NogoodPropagator) addWatch(a *Assignments, p Predicate, ngID uint32, g
 	if pid == NoPredicateID {
 		return
 	}
-	if int(pid) >= len(np.watches) {
-		needed := int(pid) + 1 - len(np.watches)
-		np.watches = append(np.watches, make([][]nogoodWatch, needed)...)
+	for len(np.watches) <= int(pid) {
+		np.watches = append(np.watches, nil)
 	}
 	np.watches[pid] = append(np.watches[pid], nogoodWatch{ngID: ngID, guard: guard})
 }
@@ -943,14 +912,10 @@ func (np *NogoodPropagator) removeWatch(a *Assignments, p Predicate, ngID uint32
 	}
 }
 
-func (np *NogoodPropagator) deleteNogood(a *Assignments, ngID uint32) {
-	ng := np.nogoods[ngID]
+func (np *NogoodPropagator) markDeleted(ngID uint32) {
+	ng := &np.nogoods[ngID]
 	if ng.deleted {
 		return
-	}
-	if len(ng.preds) >= 2 {
-		np.removeWatch(a, ng.preds[0], ngID)
-		np.removeWatch(a, ng.preds[1], ngID)
 	}
 	ng.deleted = true
 	ng.preds = nil
@@ -964,6 +929,21 @@ func (np *NogoodPropagator) deleteNogood(a *Assignments, ngID uint32) {
 	}
 }
 
+// purgeDeletedWatches compacts all watch lists in a single linear pass,
+// avoiding O(deleted * avgWatchLen) per-nogood removals during ReduceDB/Simplify.
+func (np *NogoodPropagator) purgeDeletedWatches() {
+	for pid, ws := range np.watches {
+		keep := 0
+		for _, w := range ws {
+			if !np.nogoods[w.ngID].deleted {
+				ws[keep] = w
+				keep++
+			}
+		}
+		np.watches[pid] = ws[:keep]
+	}
+}
+
 func (np *NogoodPropagator) bumpNogood(ng *nogood) {
 	ng.activity += np.activityInc
 	if ng.activity > activityRescaleThreshold {
@@ -972,7 +952,7 @@ func (np *NogoodPropagator) bumpNogood(ng *nogood) {
 }
 
 func (np *NogoodPropagator) updateLBD(ngID uint32, newLBD uint32) {
-	ng := np.nogoods[ngID]
+	ng := &np.nogoods[ngID]
 	if ng.deleted || !ng.learned || newLBD >= ng.lbd {
 		return
 	}
@@ -987,12 +967,12 @@ func (np *NogoodPropagator) updateLBD(ngID uint32, newLBD uint32) {
 
 func (np *NogoodPropagator) rescaleActivities() {
 	for _, ngID := range np.cores {
-		if ng := np.nogoods[ngID]; !ng.deleted {
+		if ng := &np.nogoods[ngID]; !ng.deleted {
 			ng.activity *= activityRescaleFactor
 		}
 	}
 	for _, ngID := range np.locals {
-		if ng := np.nogoods[ngID]; !ng.deleted {
+		if ng := &np.nogoods[ngID]; !ng.deleted {
 			ng.activity *= activityRescaleFactor
 		}
 	}
@@ -1001,13 +981,13 @@ func (np *NogoodPropagator) rescaleActivities() {
 
 func (np *NogoodPropagator) pushBoundReason(
 	a *Assignments,
-	sother []Predicate,
+	otherPreds []Predicate,
 	x DomainID,
 	kind PredicateKind,
 	boundVal int32,
 	includeBound bool,
 ) ReasonRef {
-	np.reasonBuf = append(np.reasonBuf[:0], sother...)
+	np.reasonBuf = append(np.reasonBuf[:0], otherPreds...)
 	if includeBound {
 		np.reasonBuf = append(np.reasonBuf, NewPredicate(x, kind, boundVal))
 	}
@@ -1035,6 +1015,62 @@ func (np *NogoodPropagator) buildUnitConflict(ng *nogood, propagatedIdx int, lif
 	buf = append(buf, lifted...)
 	np.conflictBuf = buf
 	return buf
+}
+
+// forbiddenSet represents the forbidden domain interval [minForb, maxForb] of a
+// single variable (with exclusions stored separately), shared by Extended Nogood
+// Propagation and CPIP asserting checks.
+type forbiddenSet struct {
+	minForb int32
+	maxForb int32
+	hasLB   bool
+	hasUB   bool
+}
+
+// summarizeForbiddenSet parses a single-variable predicate slice into its
+// tightened forbidden interval [minForb, maxForb] clamped to initial domain
+// bounds and returns deduplicated PredNE exclusions lying inside [minForb, maxForb].
+func summarizeForbiddenSet(a *Assignments, x DomainID, preds []Predicate, exclDst []int32) (forbiddenSet, []int32) {
+	fs := forbiddenSet{
+		minForb: a.InitLowerBound(x),
+		maxForb: a.InitUpperBound(x),
+	}
+	excl := exclDst[:0]
+
+	for _, p := range preds {
+		v := p.Value()
+		switch p.Kind() {
+		case PredGE:
+			if v > fs.minForb {
+				fs.minForb = v
+				fs.hasLB = true
+			}
+		case PredLE:
+			if v < fs.maxForb {
+				fs.maxForb = v
+				fs.hasUB = true
+			}
+		case PredEQ:
+			if v > fs.minForb {
+				fs.minForb = v
+				fs.hasLB = true
+			}
+			if v < fs.maxForb {
+				fs.maxForb = v
+				fs.hasUB = true
+			}
+		case PredNE:
+			excl = append(excl, v)
+		}
+	}
+
+	kept := excl[:0]
+	for _, d := range excl {
+		if d >= fs.minForb && d <= fs.maxForb && !containsInt32(kept, d) {
+			kept = append(kept, d)
+		}
+	}
+	return fs, kept
 }
 
 func placeDistinctVarWatch(preds []Predicate) {

@@ -72,6 +72,14 @@ func (h *IntMaxHeap) PushOrUpdate(id int, score float64) {
 	}
 }
 
+// Peek returns the ID with the highest score without removing it.
+func (h *IntMaxHeap) Peek() (int, bool) {
+	if len(h.heap) == 0 {
+		return 0, false
+	}
+	return h.heap[0], true
+}
+
 // Pop removes and returns the ID with the highest score.
 func (h *IntMaxHeap) Pop() (int, bool) {
 	if len(h.heap) == 0 {

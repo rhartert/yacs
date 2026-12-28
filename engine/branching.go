@@ -1,6 +1,9 @@
 package engine
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
 // Brancher selects the next search decision predicate from the current
 // partial assignment. Returning (NoPredicate, false) signals that all
@@ -151,20 +154,24 @@ func (b *VSIDSBrancher) OnBacktrack(id DomainID, lastVal int32) {
 
 func (b *VSIDSBrancher) popUnassigned(a *Assignments) (DomainID, bool) {
 	for {
-		raw, ok := b.heap.Pop()
+		raw, ok := b.heap.Peek()
 		if !ok {
 			return NoDomain, false
 		}
 		id := DomainID(raw)
 		if a.IsAssigned(id) {
+			b.heap.Pop()
 			continue
 		}
-		// Keep id in the heap because a bound split may leave an integer domain unassigned.
-		b.heap.PushOrUpdate(raw, b.activities[raw])
+		// Keep id at the root in O(1) because a bound split may leave an integer domain unassigned.
 		return id, true
 	}
 }
 
+// choosePredicate returns a bound split over [lb, ub] using saved value sv when
+// valid: sv == ub branches on [x >= ub] (negation [x <= ub-1]), while sv < ub
+// branches on [x <= sv] (negation [x >= sv+1]), so both branches strictly shrink
+// the domain.
 func (b *VSIDSBrancher) choosePredicate(a *Assignments, id DomainID) Predicate {
 	lb, ub := a.LowerBound(id), a.UpperBound(id)
 	if b.phaseSaving && b.hasSaved[id] {
@@ -205,7 +212,7 @@ func (b *VSIDSBrancher) rescaleActivities() {
 // and branches on x <= lb(x). If vars is empty, all domains in Assignments are
 // considered.
 func FirstFailBrancher(vars []IntVar) Brancher {
-	return &firstFailBrancher{vars: cloneIntVars(vars)}
+	return &firstFailBrancher{vars: slices.Clone(vars)}
 }
 
 type firstFailBrancher struct {
@@ -260,7 +267,7 @@ func (b *firstFailBrancher) NextDecision(a *Assignments) (Predicate, bool) {
 // branches on x <= lb(x). If vars is empty, all domains in Assignments are
 // considered.
 func SmallestMinBrancher(vars []IntVar) Brancher {
-	return &smallestMinBrancher{vars: cloneIntVars(vars)}
+	return &smallestMinBrancher{vars: slices.Clone(vars)}
 }
 
 type smallestMinBrancher struct {
@@ -308,7 +315,7 @@ func (b *smallestMinBrancher) NextDecision(a *Assignments) (Predicate, bool) {
 // variable in vars and branches on x <= lb(x). If vars is empty, domains are
 // scanned in DomainID order.
 func LexicographicBrancher(vars []IntVar) Brancher {
-	return &lexicographicBrancher{vars: cloneIntVars(vars)}
+	return &lexicographicBrancher{vars: slices.Clone(vars)}
 }
 
 type lexicographicBrancher struct {
@@ -401,13 +408,4 @@ func (b *alternatingBrancher) OnNewVar(id DomainID) {
 	if h, ok := b.secondary.(NewVarHook); ok {
 		h.OnNewVar(id)
 	}
-}
-
-func cloneIntVars(vars []IntVar) []IntVar {
-	if len(vars) == 0 {
-		return nil
-	}
-	out := make([]IntVar, len(vars))
-	copy(out, vars)
-	return out
 }

@@ -7,6 +7,9 @@ import (
 
 func TestIntMaxHeapBasicAndTieBreaking(t *testing.T) {
 	h := NewIntMaxHeap(4)
+	if _, ok := h.Peek(); ok {
+		t.Fatalf("Peek on empty heap succeeded")
+	}
 	if _, ok := h.Pop(); ok {
 		t.Fatalf("Pop on empty heap succeeded")
 	}
@@ -18,6 +21,9 @@ func TestIntMaxHeapBasicAndTieBreaking(t *testing.T) {
 	h.PushOrUpdate(0, 1.0)
 
 	for want := 0; want < 4; want++ {
+		if peeked, ok := h.Peek(); !ok || peeked != want {
+			t.Fatalf("Peek() = (%d, %v), want (%d, true)", peeked, ok, want)
+		}
 		got, ok := h.Pop()
 		if !ok || got != want {
 			t.Fatalf("Pop() = (%d, %v), want (%d, true)", got, ok, want)

@@ -593,6 +593,68 @@ func FuzzSolver(f *testing.F) {
 	})
 }
 
+func TestSolverIncrementalAddAfterSolve(t *testing.T) {
+	// Scenario 1: Solve() leaves DL > 0; AddNogood forbidding either the found
+	// solution or another value must backtrack to DL 0 cleanly.
+	s := NewSolver()
+	x := s.NewIntVar(0, 5)
+	if st := s.Solve(); st != Satisfiable {
+		t.Fatalf("initial Solve() = %s, want satisfiable", st)
+	}
+	firstVal := s.Value(x)
+	otherVal := (firstVal + 1) % 6
+
+	if !s.AddNogood(x.EQ(firstVal)) {
+		t.Fatalf("AddNogood(x == %d) falsely marked solver UNSAT", firstVal)
+	}
+	if !s.AddNogood(x.EQ(otherVal)) {
+		t.Fatalf("AddNogood(x == %d) falsely marked solver UNSAT", otherVal)
+	}
+	if st := s.Solve(); st != Satisfiable {
+		t.Fatalf("second Solve() = %s, want satisfiable", st)
+	}
+	if got := s.Value(x); got == firstVal || got == otherVal {
+		t.Fatalf("incremental nogoods lost or corrupted: got x=%d (forbidden: %d, %d)", got, firstVal, otherVal)
+	}
+
+	// Scenario 2: AddPropagator after Solve() must initialize at root DL 0 and propagate.
+	s2 := NewSolver()
+	a := s2.NewIntVar(0, 3)
+	b := s2.NewIntVar(0, 3)
+	s2.PostRoot(a.EQ(2))
+	if st := s2.Solve(); st != Satisfiable {
+		t.Fatalf("initial s2.Solve() = %s", st)
+	}
+	if err := s2.AddPropagator(&testNotEqualProp{x: a, y: b}); err != nil {
+		t.Fatalf("AddPropagator after Solve failed: %v", err)
+	}
+	if err := s2.AddPropagator(&testNotEqualProp{x: b, y: ConstVar(0)}); err != nil {
+		t.Fatalf("AddPropagator(b != 0) failed: %v", err)
+	}
+	if st := s2.Solve(); st != Satisfiable {
+		t.Fatalf("s2.Solve() after AddPropagator = %s", st)
+	}
+	if s2.Value(b) == 2 || s2.Value(b) == 0 {
+		t.Fatalf("propagator added after Solve not enforced: a=%d b=%d", s2.Value(a), s2.Value(b))
+	}
+}
+
+func TestSolverMaximizeAffineObjectivePastMaxVal(t *testing.T) {
+	// Scaled objective 2*x has feasible values up to 2*MaxVal (within int32).
+	// Maximize must not stop prematurely once the incumbent crosses MaxVal.
+	s := NewSolver()
+	x := s.NewIntVar(MaxVal-3, MaxVal)
+	obj := x.ScaleBy(2)
+
+	if st := s.Maximize(obj, nil); st != Satisfiable {
+		t.Fatalf("Maximize = %s, want satisfiable", st)
+	}
+	want := 2 * MaxVal
+	if got := s.Value(obj); got != want {
+		t.Fatalf("Maximize(2*x) = %d, want %d", got, want)
+	}
+}
+
 func bruteForceNogoods(numVars int, domMax int32, nogoods [][]Predicate) bool {
 	assign := make([]int32, numVars)
 	var dfs func(idx int) bool

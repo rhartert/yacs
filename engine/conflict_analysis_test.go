@@ -143,7 +143,8 @@ func TestResolutionResolverPredEQDecisionStop(t *testing.T) {
 	a.NewDecisionLevel()
 	a.PostDecision(PredLowerBound(y, 1))
 
-	// PredEQ decision decomposes into TWO IsDecision trail entries ([x >= 5] and [x <= 5]).
+	// Interior PredEQ decision records a single PredEQ IsDecision trail entry
+	// whose [x >= 5] and [x <= 5] bounds both resolve at DecisionTrailPos().
 	a.NewDecisionLevel()
 	a.PostDecision(PredEqual(x, 5))
 
@@ -218,5 +219,101 @@ func TestResolutionResolverAssumptionsCore(t *testing.T) {
 	}
 	if !hasA1 || !hasA3 {
 		t.Fatalf("core missing expected assumptions: %v", core)
+	}
+}
+
+func TestResolutionResolverMinimizeNoSelfJustification(t *testing.T) {
+	// Regression test for cross-candidate minState cache poisoning:
+	// DL 0: x in [0, 10] with holes 3, 4.
+	// DL 1: decide [d1 >= 1] -> [x >= 3] -> hole-skip [x >= 5] (reason {[x >= 3], [x != 3], [x != 4]}).
+	// DL 2: decide [d2 >= 1] -> [c >= 1] (reason {[x >= 3], [d2 >= 1]}).
+	// DL 3: decide [z >= 1], conflict {[z >= 1], [c >= 1], [x >= 5]}.
+	// Testing [c >= 1] first sees [x >= 3] entailed by surviving [x >= 5], then keeps [c >= 1].
+	// Testing [x >= 5] next MUST NOT reuse that cached state to delete [x >= 5] itself!
+	a := NewAssignments()
+	np := NewNogoodPropagator(0.999)
+	res := NewResolutionResolver()
+
+	x := a.NewDomain(0, 10)
+	d1 := a.NewDomain(0, 1)
+	d2 := a.NewDomain(0, 1)
+	c := a.NewDomain(0, 1)
+	z := a.NewDomain(0, 1)
+
+	a.Post(PredNotEqual(x, 3), NoReason)
+	a.Post(PredNotEqual(x, 4), NoReason)
+
+	a.NewDecisionLevel() // DL 1
+	a.PostDecision(PredLowerBound(d1, 1))
+	a.Post(PredLowerBound(x, 3), a.Reasons().PushSingle(PredLowerBound(d1, 1)))
+	if a.LowerBound(x) != 5 {
+		t.Fatalf("expected hole-skip LB(x)=5, got %d", a.LowerBound(x))
+	}
+
+	a.NewDecisionLevel() // DL 2
+	a.PostDecision(PredLowerBound(d2, 1))
+	a.Post(PredLowerBound(c, 1), a.Reasons().PushTwo(PredLowerBound(x, 3), PredLowerBound(d2, 1)))
+
+	a.NewDecisionLevel() // DL 3
+	a.PostDecision(PredLowerBound(z, 1))
+
+	conflict := []Predicate{
+		PredLowerBound(z, 1),
+		PredLowerBound(c, 1),
+		PredLowerBound(x, 5),
+	}
+	learned, btLevel, _ := res.Analyze(a, np, conflict, false, nil)
+	if btLevel != 2 {
+		t.Fatalf("btLevel = %d, want 2", btLevel)
+	}
+	hasX5 := false
+	for _, p := range learned {
+		if p == PredLowerBound(x, 5) {
+			hasX5 = true
+		}
+	}
+	if !hasX5 {
+		t.Fatalf("unsound self-justification deleted [x >= 5] from learned nogood: %v", learned)
+	}
+}
+
+func TestResolutionResolverPredEQDecisionWideLiftedFallback(t *testing.T) {
+	// Lifted wide conflict {[x >= 100], [x <= 300], [y >= 1]} on a PredEQ(x, 200)
+	// decision with x ∈ [0, 500] at DL 1 would NOT propagate at DL 1 (width 200 > 64).
+	// Both 1UIP and CPIP must fall back to [x == 200] so AddLearned propagates [x != 200].
+	for _, useCPIP := range []bool{false, true} {
+		a := NewAssignments()
+		np := NewNogoodPropagator(0.999)
+		res := NewResolutionResolver()
+
+		x := a.NewDomain(0, 500)
+		y := a.NewDomain(0, 1)
+
+		a.NewDecisionLevel() // DL 1
+		a.PostDecision(PredLowerBound(y, 1))
+
+		a.NewDecisionLevel() // DL 2
+		a.PostDecision(PredEqual(x, 200))
+
+		conflict := []Predicate{
+			PredLowerBound(x, 100),
+			PredUpperBound(x, 300),
+			PredLowerBound(y, 1),
+		}
+		learned, btLevel, _ := res.Analyze(a, np, conflict, useCPIP, nil)
+		if btLevel != 1 {
+			t.Fatalf("useCPIP=%v: btLevel=%d, want 1", useCPIP, btLevel)
+		}
+		if len(learned) != 2 || learned[0] != PredEqual(x, 200) || learned[1] != PredLowerBound(y, 1) {
+			t.Fatalf("useCPIP=%v: expected asserting {[x == 200], [y >= 1]}, got %v", useCPIP, learned)
+		}
+
+		a.BacktrackTo(btLevel)
+		if _, ok := np.AddLearned(a, learned, 2); !ok {
+			t.Fatalf("useCPIP=%v: AddLearned failed", useCPIP)
+		}
+		if a.Contains(x, 200) {
+			t.Fatalf("useCPIP=%v: learned nogood failed to remove 200 from x at btLevel", useCPIP)
+		}
 	}
 }

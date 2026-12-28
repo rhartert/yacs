@@ -102,9 +102,9 @@ type SearchEvent struct {
 type Options struct {
 	VariableDecay float64
 	NogoodDecay   float64
-	// MaxConflicts limits total search conflicts; negative values disable the limit.
+	// MaxConflicts limits total search conflicts; values <= 0 disable the limit.
 	MaxConflicts int64
-	// Timeout limits wall-clock solve duration; negative values disable the limit.
+	// Timeout limits wall-clock solve duration; values <= 0 disable the limit.
 	Timeout     time.Duration
 	PhaseSaving bool
 	// UseCPIP enables Conflict-Driven Predicate Inference Propagation, stopping

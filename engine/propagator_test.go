@@ -190,7 +190,21 @@ func TestPropagationContextPostAndConflict(t *testing.T) {
 	if ctx.InitLowerBound(x) != 0 || ctx.InitUpperBound(x) != 10 ||
 		!ctx.Contains(x, 7) || !ctx.IsTrue(x.GE(6)) || !ctx.IsFalse(x.LE(5)) ||
 		!ctx.IsUnknown(x.GE(8)) || ctx.Eval(x.GE(6)) != TruthTrue ||
-		ctx.Trail() != a.Trail() || ctx.DecisionLevel() != 1 {
+		ctx.Trail() != a.Trail() || ctx.DecisionLevel() != 1 || ctx.TrailLen() != a.TrailLen() {
 		t.Fatal("PropagationContext query mismatch")
+	}
+
+	// Verify TrailLen tracks pushes and rewinds on BacktrackTo.
+	lenAtDL1 := ctx.TrailLen()
+	a.NewDecisionLevel()
+	if !ctx.Post(x.GE(8), []Predicate{y.GE(5)}) {
+		t.Fatal("valid bound tightening at DL2 should succeed")
+	}
+	if ctx.TrailLen() != lenAtDL1+1 {
+		t.Fatalf("TrailLen after DL2 post = %d, want %d", ctx.TrailLen(), lenAtDL1+1)
+	}
+	a.BacktrackTo(1)
+	if ctx.TrailLen() != lenAtDL1 {
+		t.Fatalf("TrailLen after BacktrackTo(1) = %d, want %d", ctx.TrailLen(), lenAtDL1)
 	}
 }

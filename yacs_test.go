@@ -130,6 +130,134 @@ func TestRCPSP(t *testing.T) {
 	}
 }
 
+func TestRCPSPExactMakespanRegression(t *testing.T) {
+	cases := []struct {
+		path string
+		want int32
+	}{
+		{filepath.Join("examples", "rcpsp", "data", "j30", "j301_1.json"), 43},
+		{filepath.Join("examples", "rcpsp", "data", "j30", "j301_2.json"), 47},
+		{filepath.Join("examples", "rcpsp", "data", "j30", "j301_3.json"), 47},
+		{filepath.Join("examples", "rcpsp", "data", "j30", "j301_4.json"), 62},
+		{filepath.Join("examples", "rcpsp", "data", "j30", "j301_5.json"), 39},
+		{filepath.Join("examples", "rcpsp", "data", "j30", "j301_6.json"), 48},
+		{filepath.Join("examples", "rcpsp", "data", "j30", "j301_7.json"), 60},
+		{filepath.Join("examples", "rcpsp", "data", "j30", "j301_8.json"), 53},
+		{filepath.Join("examples", "rcpsp", "data", "j30", "j301_9.json"), 49},
+		{filepath.Join("examples", "rcpsp", "data", "j30", "j301_10.json"), 45},
+		{filepath.Join("examples", "rcpsp", "data", "j30", "j3029_1.json"), 85},
+		{filepath.Join("examples", "rcpsp", "data", "j120", "j1209_1.json"), 88},
+	}
+
+	for _, tc := range cases {
+		t.Run(filepath.Base(tc.path), func(t *testing.T) {
+			inst := loadRCPSP(t, tc.path)
+			st, sol, starts, ms, _ := solveRCPSPWithOptions(t, inst, true, false, 10*time.Second, "alternating")
+			if st != yacs.Satisfiable {
+				t.Fatalf("%s: status = %s, want satisfiable", tc.path, st)
+			}
+			verifyRCPSPSchedule(t, inst, sol, starts, ms, true)
+			if got := sol.Value(ms); got != tc.want {
+				t.Fatalf("%s: makespan = %d, want %d", tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
+func BenchmarkRCPSP(b *testing.B) {
+	cases := []struct {
+		name         string
+		path         string
+		maxConflicts int64
+		wantMS       int32 // 0 means fixed-budget (don't require optimal)
+	}{
+		{"j3013_1_10k", filepath.Join("examples", "rcpsp", "data", "j30", "j3013_1.json"), 10000, 0},
+		{"j609_1_10k", filepath.Join("examples", "rcpsp", "data", "j60", "j609_1.json"), 10000, 0},
+		{"j6013_1_10k", filepath.Join("examples", "rcpsp", "data", "j60", "j6013_1.json"), 10000, 0},
+		{"j1201_1_10k", filepath.Join("examples", "rcpsp", "data", "j120", "j1201_1.json"), 10000, 0},
+		{"j1201_2_10k", filepath.Join("examples", "rcpsp", "data", "j120", "j1201_2.json"), 10000, 0},
+		{"j3029_1_opt", filepath.Join("examples", "rcpsp", "data", "j30", "j3029_1.json"), 0, 85},
+		{"j1209_1_opt", filepath.Join("examples", "rcpsp", "data", "j120", "j1209_1.json"), 0, 88},
+	}
+
+	for _, tc := range cases {
+		data, err := os.ReadFile(tc.path)
+		if err != nil {
+			b.Fatalf("read %s: %v", tc.path, err)
+		}
+		inst, err := parsers.Parse(bytes.NewReader(data))
+		if err != nil {
+			b.Fatalf("parse %s: %v", tc.path, err)
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			var totalConflicts, totalProps uint64
+			for b.Loop() {
+				s, _, ms := buildRCPSPBenchmarkSolver(b, inst, tc.maxConflicts)
+				st := s.Minimize(ms, nil)
+				if tc.wantMS > 0 && (st != yacs.Satisfiable || s.Value(ms) != tc.wantMS) {
+					b.Fatalf("%s: got (%s, %d), want (satisfiable, %d)", tc.name, st, s.Value(ms), tc.wantMS)
+				}
+				stats := s.Statistics()
+				totalConflicts += stats.Conflicts
+				totalProps += stats.Propagations
+			}
+			sec := b.Elapsed().Seconds()
+			if sec > 0 {
+				b.ReportMetric(float64(totalConflicts)/sec, "conflicts/s")
+				b.ReportMetric(float64(totalProps)/sec, "props/s")
+			}
+		})
+	}
+}
+
+func buildRCPSPBenchmarkSolver(b *testing.B, inst *parsers.Instance, maxConflicts int64) (*yacs.Solver, []yacs.IntVar, yacs.IntVar) {
+	b.Helper()
+	opts := yacs.DefaultOptions
+	opts.UseCPIP = true
+	opts.MaxConflicts = maxConflicts
+	s := yacs.NewSolver(opts)
+	horizon := int32(inst.Horizon)
+	starts := make([]yacs.IntVar, len(inst.Tasks))
+	for i, task := range inst.Tasks {
+		starts[i] = s.NewIntVar(0, horizon-int32(task.Duration))
+	}
+	makespan := s.NewIntVar(0, horizon)
+	for i, task := range inst.Tasks {
+		dur := int32(task.Duration)
+		for _, succ := range task.Successors {
+			if err := s.AddLinearLE([]yacs.IntVar{starts[i], starts[succ].Negate()}, -dur); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := s.AddLinearLE([]yacs.IntVar{starts[i], makespan.Negate()}, -dur); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for r, res := range inst.Resources {
+		tasks := make([]yacs.Task, 0, len(inst.Tasks))
+		for i, task := range inst.Tasks {
+			if task.Duration <= 0 || r >= len(task.Demands) || task.Demands[r] <= 0 {
+				continue
+			}
+			tasks = append(tasks, yacs.Task{
+				Start:    starts[i],
+				Duration: int32(task.Duration),
+				Demand:   yacs.ConstVar(int32(task.Demands[r])),
+			})
+		}
+		if len(tasks) > 0 {
+			if err := s.AddCumulative(tasks, yacs.ConstVar(int32(res.Capacity))); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	s.SetBrancher(yacs.NewAlternatingBrancher(
+		yacs.NewSmallestMinBrancher(starts),
+		yacs.NewVSIDSBrancher(opts.VariableDecay, opts.PhaseSaving),
+	))
+	return s, starts, makespan
+}
+
 func TestFixedSearchNQueensAndRCPSP(t *testing.T) {
 	t.Run("nqueens_lexicographic_order", func(t *testing.T) {
 		const n = 6

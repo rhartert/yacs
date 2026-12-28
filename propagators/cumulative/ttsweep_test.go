@@ -1,17 +1,18 @@
-package propagators
+package cumulative
 
 import (
 	"math/rand"
 	"testing"
 
 	"github.com/rhartert/yacs/engine"
+	"github.com/rhartert/yacs/propagators"
 )
 
-func TestTimeTableGHSDirectFilteringAndEdgeCases(t *testing.T) {
+func TestTimeTableSweepDirectFilteringAndEdgeCases(t *testing.T) {
 	t.Run("negative duration returns Init error", func(t *testing.T) {
 		s := engine.NewSolver()
 		x := s.NewIntVar(0, 5)
-		err := s.AddPropagator(NewTimeTableGHS([]Task{
+		err := s.AddPropagator(NewTimeTableSweep([]Task{
 			{Start: x, Duration: -1, Demand: engine.ConstVar(1)},
 		}, engine.ConstVar(2)))
 		if err == nil {
@@ -30,7 +31,7 @@ func TestTimeTableGHSDirectFilteringAndEdgeCases(t *testing.T) {
 				{Start: s1, Duration: 3, Demand: engine.ConstVar(2)},
 				{Start: s2, Duration: 3, Demand: engine.ConstVar(2)},
 			}
-			if err := s.AddPropagator(NewTimeTableGHS(tasks, engine.ConstVar(4))); err != nil {
+			if err := s.AddPropagator(NewTimeTableSweep(tasks, engine.ConstVar(4))); err != nil {
 				t.Fatal(err)
 			}
 			return s, s1, s2
@@ -65,7 +66,7 @@ func TestTimeTableGHSDirectFilteringAndEdgeCases(t *testing.T) {
 		// Task 10 has Start = 2*u (even starts in [0, 24]), dur=2, dem=2 -> must jump past [0, 20) to >= 20 (u >= 10)!
 		u := s.NewIntVar(0, 12)
 		tasks = append(tasks, Task{Start: u.ScaleBy(2), Duration: 2, Demand: engine.ConstVar(2)})
-		if err := s.AddPropagator(NewTimeTableGHS(tasks, engine.ConstVar(4))); err != nil {
+		if err := s.AddPropagator(NewTimeTableSweep(tasks, engine.ConstVar(4))); err != nil {
 			t.Fatal(err)
 		}
 		if st := s.Minimize(u, nil); st != engine.Satisfiable || s.Value(u) != 10 {
@@ -83,7 +84,7 @@ func TestTimeTableGHSDirectFilteringAndEdgeCases(t *testing.T) {
 			{Start: t0, Duration: 4, Demand: engine.ConstVar(2)},
 			{Start: t1, Duration: 2, Demand: engine.ConstVar(3)},
 		}
-		if err := s.AddPropagator(NewTimeTableGHS(tasks, capVar)); err != nil {
+		if err := s.AddPropagator(NewTimeTableSweep(tasks, capVar)); err != nil {
 			t.Fatal(err)
 		}
 		if st, _ := s.SolveWithAssumptions([]engine.Predicate{capVar.LE(4)}); st != engine.Unsatisfiable {
@@ -97,7 +98,7 @@ func TestTimeTableGHSDirectFilteringAndEdgeCases(t *testing.T) {
 		sUnsat := engine.NewSolver()
 		u0 := sUnsat.NewIntVar(1, 2)
 		u1 := sUnsat.NewIntVar(2, 2)
-		if err := sUnsat.AddPropagator(NewTimeTableGHS([]Task{
+		if err := sUnsat.AddPropagator(NewTimeTableSweep([]Task{
 			{Start: u0, Duration: 4, Demand: engine.ConstVar(2)},
 			{Start: u1, Duration: 2, Demand: engine.ConstVar(3)},
 		}, engine.ConstVar(4))); err != nil {
@@ -121,7 +122,7 @@ func TestTimeTableGHSDirectFilteringAndEdgeCases(t *testing.T) {
 			{Start: s1, Duration: 5, Demand: engine.ConstVar(0)},   // zero demand
 			{Start: s2, Duration: 2, Demand: engine.ConstVar(3)},   // fits in cap=3
 		}
-		if err := s.AddPropagator(NewTimeTableGHS(tasks, engine.ConstVar(3))); err != nil {
+		if err := s.AddPropagator(NewTimeTableSweep(tasks, engine.ConstVar(3))); err != nil {
 			t.Fatal(err)
 		}
 		got := 0
@@ -137,7 +138,7 @@ func TestTimeTableGHSDirectFilteringAndEdgeCases(t *testing.T) {
 	t.Run("negative capacity rejected", func(t *testing.T) {
 		s := engine.NewSolver()
 		capVar := s.NewIntVar(-3, -1)
-		if err := s.AddPropagator(NewTimeTableGHS(nil, capVar)); err != nil {
+		if err := s.AddPropagator(NewTimeTableSweep(nil, capVar)); err != nil {
 			t.Fatal(err)
 		}
 		if st := s.Solve(); st != engine.Unsatisfiable {
@@ -146,30 +147,7 @@ func TestTimeTableGHSDirectFilteringAndEdgeCases(t *testing.T) {
 	})
 }
 
-func checkCumulativeSchedule(starts, durs, dems []int32, capVal int32) bool {
-	if capVal < 0 {
-		return false
-	}
-	// Check every start time point where usage can jump (sufficient for step functions).
-	for i := range starts {
-		if durs[i] == 0 || dems[i] == 0 {
-			continue
-		}
-		t := starts[i]
-		var usage int64
-		for j := range starts {
-			if durs[j] > 0 && starts[j] <= t && t < starts[j]+durs[j] {
-				usage += int64(dems[j])
-			}
-		}
-		if usage > int64(capVal) {
-			return false
-		}
-	}
-	return true
-}
-
-func TestTimeTableGHSBruteForceOracleConstantDemands(t *testing.T) {
+func TestTimeTableSweepBruteForceOracleConstantDemands(t *testing.T) {
 	rng := rand.New(rand.NewSource(404))
 
 	for trial := range 25 {
@@ -226,7 +204,7 @@ func TestTimeTableGHSBruteForceOracleConstantDemands(t *testing.T) {
 				}
 			}
 
-			if err := s.AddPropagator(NewTimeTableGHS(tasks, engine.ConstVar(capVal))); err != nil {
+			if err := s.AddPropagator(NewTimeTableSweep(tasks, engine.ConstVar(capVal))); err != nil {
 				t.Fatalf("trial %d: %v", trial, err)
 			}
 
@@ -254,7 +232,7 @@ func TestTimeTableGHSBruteForceOracleConstantDemands(t *testing.T) {
 	}
 }
 
-func TestTimeTableGHSVariableDemandsAndCapacityOracle(t *testing.T) {
+func TestTimeTableSweepVariableDemandsAndCapacityOracle(t *testing.T) {
 	rng := rand.New(rand.NewSource(505))
 
 	for trial := range 15 {
@@ -328,7 +306,7 @@ func TestTimeTableGHSVariableDemandsAndCapacityOracle(t *testing.T) {
 			}
 			allVars = append(allVars, capVar)
 
-			if err := s.AddPropagator(NewTimeTableGHS(tasks, capVar)); err != nil {
+			if err := s.AddPropagator(NewTimeTableSweep(tasks, capVar)); err != nil {
 				t.Fatalf("trial %d: %v", trial, err)
 			}
 
@@ -357,7 +335,7 @@ func TestTimeTableGHSVariableDemandsAndCapacityOracle(t *testing.T) {
 	}
 }
 
-func TestTimeTableGHSMiniRCPSPOptimum(t *testing.T) {
+func TestTimeTableSweepMiniRCPSPOptimum(t *testing.T) {
 	// 5 tasks with precedence edges + cumulative resource (cap = 4):
 	// T0: dur 3, dem 2
 	// T1: dur 2, dem 3
@@ -385,16 +363,16 @@ func TestTimeTableGHSMiniRCPSPOptimum(t *testing.T) {
 		precedences := [][2]int{{0, 2}, {1, 3}, {0, 4}, {1, 4}}
 		for _, e := range precedences {
 			u, v := e[0], e[1]
-			if err := s.AddPropagator(NewLinearLE([]engine.IntVar{starts[u], starts[v].Negate()}, -durs[u])); err != nil {
+			if err := s.AddPropagator(propagators.NewLinearLE([]engine.IntVar{starts[u], starts[v].Negate()}, -durs[u])); err != nil {
 				t.Fatal(err)
 			}
 		}
 		for i := range durs {
-			if err := s.AddPropagator(NewLinearLE([]engine.IntVar{starts[i], makespan.Negate()}, -durs[i])); err != nil {
+			if err := s.AddPropagator(propagators.NewLinearLE([]engine.IntVar{starts[i], makespan.Negate()}, -durs[i])); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := s.AddPropagator(NewTimeTableGHS(tasks, engine.ConstVar(capVal))); err != nil {
+		if err := s.AddPropagator(NewTimeTableSweep(tasks, engine.ConstVar(capVal))); err != nil {
 			t.Fatal(err)
 		}
 
@@ -424,7 +402,7 @@ func TestTimeTableGHSMiniRCPSPOptimum(t *testing.T) {
 	}
 }
 
-func TestTimeTableGHSZeroAllocSort(t *testing.T) {
+func TestTimeTableSweepZeroAllocSort(t *testing.T) {
 	for _, n := range []int{8, 32} {
 		ev := make([]sweepEvent, n)
 		allocs := testing.AllocsPerRun(50, func() {
@@ -439,7 +417,7 @@ func TestTimeTableGHSZeroAllocSort(t *testing.T) {
 	}
 }
 
-func TestTimeTableGHSWideMandatoryPartSingleStepJump(t *testing.T) {
+func TestTimeTableSweepWideMandatoryPartSingleStepJump(t *testing.T) {
 	// Task A occupies [0, 500_000_000) mandatorily (demand 2, cap 2).
 	// Task B has duration 1 over [0, 500_000_000] (demand 1): must jump in O(1)
 	// directly to 500_000_000 (LB pass), and symmetrically for Task C over
@@ -451,7 +429,7 @@ func TestTimeTableGHSWideMandatoryPartSingleStepJump(t *testing.T) {
 	sB := s.NewIntVar(0, wide)
 	sC := s.NewIntVar(-1, wide-1)
 
-	err := s.AddPropagator(NewTimeTableGHS([]Task{
+	err := s.AddPropagator(NewTimeTableSweep([]Task{
 		{Start: sA, Duration: wide, Demand: engine.ConstVar(2)},
 		{Start: sB, Duration: 1, Demand: engine.ConstVar(1)},
 		{Start: sC, Duration: 1, Demand: engine.ConstVar(1)},
@@ -474,11 +452,11 @@ func TestTimeTableGHSWideMandatoryPartSingleStepJump(t *testing.T) {
 	}
 }
 
-func TestTimeTableGHSSingleTaskDemandAndScaledVars(t *testing.T) {
+func TestTimeTableSweepSingleTaskDemandAndScaledVars(t *testing.T) {
 	// 1. Single-task demand overload without any mandatory part -> root UNSAT with 0 decisions.
 	s1 := engine.NewSolver()
 	st1 := s1.NewIntVar(0, engine.MaxVal)
-	if err := s1.AddPropagator(NewTimeTableGHS([]Task{
+	if err := s1.AddPropagator(NewTimeTableSweep([]Task{
 		{Start: st1, Duration: 1, Demand: engine.ConstVar(5)},
 	}, engine.ConstVar(3))); err != nil {
 		t.Fatal(err)
@@ -494,7 +472,7 @@ func TestTimeTableGHSSingleTaskDemandAndScaledVars(t *testing.T) {
 	s2 := engine.NewSolver()
 	st2 := s2.NewIntVar(0, engine.MaxVal)
 	cap2 := s2.NewIntVar(0, 10)
-	if err := s2.AddPropagator(NewTimeTableGHS([]Task{
+	if err := s2.AddPropagator(NewTimeTableSweep([]Task{
 		{Start: st2, Duration: 1, Demand: engine.ConstVar(6)},
 	}, cap2)); err != nil {
 		t.Fatal(err)
@@ -516,7 +494,7 @@ func TestTimeTableGHSSingleTaskDemandAndScaledVars(t *testing.T) {
 			{Start: t0, Duration: 2, Demand: d0Raw.ScaleBy(2)},
 			{Start: t1, Duration: 2, Demand: engine.ConstVar(2)},
 		}
-		if err := s.AddPropagator(NewTimeTableGHS(tasks, cRaw.ScaleBy(2))); err != nil {
+		if err := s.AddPropagator(NewTimeTableSweep(tasks, cRaw.ScaleBy(2))); err != nil {
 			t.Fatal(err)
 		}
 

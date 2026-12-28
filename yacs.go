@@ -5,6 +5,7 @@ package yacs
 import (
 	"github.com/rhartert/yacs/engine"
 	"github.com/rhartert/yacs/propagators"
+	"github.com/rhartert/yacs/propagators/cumulative"
 )
 
 // Core modeling, search, and telemetry types re-exported from engine and propagators.
@@ -19,7 +20,7 @@ type (
 	SearchEvent = engine.SearchEvent
 	EventKind   = engine.EventKind
 	Brancher    = engine.Brancher
-	Task        = propagators.Task
+	Task        = cumulative.Task
 )
 
 // Solve outcome statuses.
@@ -178,7 +179,7 @@ func (s *Solver) AddAllDiff(vars []IntVar) error {
 // AddCumulative enforces a non-preemptive cumulative resource constraint over
 // tasks sharing a resource of given capacity.
 func (s *Solver) AddCumulative(tasks []Task, capacity IntVar) error {
-	return s.eng.AddPropagator(propagators.NewTimeTableGHS(tasks, capacity))
+	return s.eng.AddPropagator(cumulative.NewTimeTableGHS(tasks, capacity))
 }
 
 // AddBoolAnd enforces b <=> (lits[0] ∧ ... ∧ lits[k-1]).

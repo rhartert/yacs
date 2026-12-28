@@ -1,0 +1,222 @@
+package engine
+
+import "testing"
+
+func TestResolutionResolver1UIPAndMinimization(t *testing.T) {
+	a := NewAssignments()
+	np := NewNogoodPropagator(0.999)
+	res := NewResolutionResolver()
+
+	// Create 4 variables.
+	x := a.NewDomain(0, 10)
+	y := a.NewDomain(0, 10)
+	z := a.NewDomain(0, 10)
+	w := a.NewDomain(0, 10)
+
+	// DL 1: decide [x >= 5], propagate [y >= 5] from [x >= 5].
+	a.NewDecisionLevel()
+	a.PostDecision(PredLowerBound(x, 5))
+	a.Post(PredLowerBound(y, 5), a.Reasons().PushSingle(PredLowerBound(x, 5)))
+
+	// DL 2: decide [z >= 4], propagate [w >= 4] from {[x >= 5], [z >= 4]},
+	// and conflict on {[y >= 5], [w >= 4], [z >= 4]}.
+	// Notice [y >= 5] is implied by [x >= 5] (both at DL 1), so recursive
+	// minimization must eliminate [y >= 5]!
+	a.NewDecisionLevel()
+	a.PostDecision(PredLowerBound(z, 4))
+	a.Post(PredLowerBound(w, 4), a.Reasons().PushTwo(PredLowerBound(x, 5), PredLowerBound(z, 4)))
+
+	conflict := []Predicate{
+		PredLowerBound(y, 5),
+		PredLowerBound(w, 4),
+		PredLowerBound(z, 4),
+	}
+
+	bumped := make(map[DomainID]int)
+	learned, btLevel, lbd := res.Analyze(a, np, conflict, false, func(id DomainID) {
+		bumped[id]++
+	})
+
+	if btLevel != 1 {
+		t.Fatalf("backtrackLevel = %d, want 1", btLevel)
+	}
+	if lbd != 2 {
+		t.Fatalf("lbd = %d, want 2", lbd)
+	}
+	// Expected learned nogood: {[z >= 4], [x >= 5]} (with [y >= 5] minimized out).
+	if len(learned) != 2 {
+		t.Fatalf("expected minimized learned nogood of length 2, got %v", learned)
+	}
+	if learned[0] != PredLowerBound(z, 4) || learned[1] != PredLowerBound(x, 5) {
+		t.Fatalf("learned = %v, want [[z >= 4] [x >= 5]]", learned)
+	}
+	if bumped[x] == 0 || bumped[z] == 0 || bumped[w] == 0 {
+		t.Fatalf("expected conflict variables bumped, got %v", bumped)
+	}
+}
+
+func TestResolutionResolverCPIPEarlyStopVs1UIP(t *testing.T) {
+	buildScenario := func(domainUB int32) (*Assignments, *NogoodPropagator, DomainID, DomainID, []Predicate) {
+		a := NewAssignments()
+		np := NewNogoodPropagator(0.999)
+
+		d := a.NewDomain(0, 10)
+		x := a.NewDomain(0, domainUB)
+		y := a.NewDomain(0, 10)
+
+		// DL 1: decide [y >= 1].
+		a.NewDecisionLevel()
+		a.PostDecision(PredLowerBound(y, 1))
+
+		// DL 2: decide [d >= 1], propagate BOTH [x >= 5] and [x <= 10] (small range
+		// or wide range depending on domainUB/bounds), causing conflict on x + y.
+		a.NewDecisionLevel()
+		a.PostDecision(PredLowerBound(d, 1))
+		a.Post(PredLowerBound(x, 5), a.Reasons().PushSingle(PredLowerBound(d, 1)))
+		a.Post(PredUpperBound(x, 10), a.Reasons().PushSingle(PredLowerBound(d, 1)))
+
+		conflict := []Predicate{
+			PredLowerBound(x, 5),
+			PredUpperBound(x, 10),
+			PredLowerBound(y, 1),
+		}
+		return a, np, d, x, conflict
+	}
+
+	// Small interior range [5, 10] (width 5 <= 64): CPIP stops at x!
+	a, np, d, x, conflict := buildScenario(20)
+	res := NewResolutionResolver()
+	learnedCPIP, btCPIP, _ := res.Analyze(a, np, conflict, true, nil)
+	if btCPIP != 1 {
+		t.Fatalf("CPIP btLevel = %d, want 1", btCPIP)
+	}
+	if len(learnedCPIP) != 3 {
+		t.Fatalf("expected CPIP cut of len 3 on x+y, got %v", learnedCPIP)
+	}
+	if learnedCPIP[0].Domain() != x || learnedCPIP[1].Domain() != x {
+		t.Fatalf("expected CPIP to stop on single variable x, got %v", learnedCPIP)
+	}
+
+	// Pure 1UIP (useCPIP=false) must resolve all the way past x to decision d.
+	learned1UIP, bt1UIP, _ := res.Analyze(a, np, conflict, false, nil)
+	if bt1UIP != 1 {
+		t.Fatalf("1UIP btLevel = %d, want 1", bt1UIP)
+	}
+	if len(learned1UIP) != 2 || learned1UIP[0].Domain() != d {
+		t.Fatalf("expected 1UIP cut on decision d, got %v", learned1UIP)
+	}
+
+	// Wide interior range [100, 300] (width 200 > 64) with lbAtBT=0, ubAtBT=500:
+	// CPIP must NOT stop at x (would not propagate at btLevel=1) and must resolve to d!
+	aWide := NewAssignments()
+	npWide := NewNogoodPropagator(0.999)
+	dW := aWide.NewDomain(0, 10)
+	xW := aWide.NewDomain(0, 500)
+	yW := aWide.NewDomain(0, 10)
+
+	aWide.NewDecisionLevel()
+	aWide.PostDecision(PredLowerBound(yW, 1))
+	aWide.NewDecisionLevel()
+	aWide.PostDecision(PredLowerBound(dW, 1))
+	aWide.Post(PredLowerBound(xW, 100), aWide.Reasons().PushSingle(PredLowerBound(dW, 1)))
+	aWide.Post(PredUpperBound(xW, 300), aWide.Reasons().PushSingle(PredLowerBound(dW, 1)))
+
+	wideConflict := []Predicate{
+		PredLowerBound(xW, 100),
+		PredUpperBound(xW, 300),
+		PredLowerBound(yW, 1),
+	}
+	learnedWide, _, _ := res.Analyze(aWide, npWide, wideConflict, true, nil)
+	if len(learnedWide) != 2 || learnedWide[0].Domain() != dW {
+		t.Fatalf("CPIP must not stop on non-propagating wide interior range; got %v", learnedWide)
+	}
+}
+
+func TestResolutionResolverPredEQDecisionStop(t *testing.T) {
+	a := NewAssignments()
+	np := NewNogoodPropagator(0.999)
+	res := NewResolutionResolver()
+
+	x := a.NewDomain(0, 10)
+	y := a.NewDomain(0, 10)
+
+	a.NewDecisionLevel()
+	a.PostDecision(PredLowerBound(y, 1))
+
+	// PredEQ decision decomposes into TWO IsDecision trail entries ([x >= 5] and [x <= 5]).
+	a.NewDecisionLevel()
+	a.PostDecision(PredEqual(x, 5))
+
+	conflict := []Predicate{
+		PredEqual(x, 5),
+		PredLowerBound(y, 1),
+	}
+	learned, btLevel, _ := res.Analyze(a, np, conflict, false, nil)
+	if btLevel != 1 {
+		t.Fatalf("btLevel = %d, want 1", btLevel)
+	}
+	// Must stop at decision and recombine [x >= 5] ∧ [x <= 5] into [x == 5].
+	if len(learned) != 2 || learned[0] != PredEqual(x, 5) || learned[1] != PredLowerBound(y, 1) {
+		t.Fatalf("expected {[x == 5], [y >= 1]}, got %v", learned)
+	}
+
+	// Backtrack to btLevel and ensure AddLearned unit-propagates x != 5.
+	a.BacktrackTo(btLevel)
+	if _, ok := np.AddLearned(a, learned, 2); !ok {
+		t.Fatal("AddLearned failed")
+	}
+	if a.Contains(x, 5) {
+		t.Fatal("expected learned nogood to remove value 5 from x at btLevel")
+	}
+}
+
+func TestResolutionResolverAssumptionsCore(t *testing.T) {
+	a := NewAssignments()
+	np := NewNogoodPropagator(0.999)
+	res := NewResolutionResolver()
+
+	x := a.NewDomain(0, 10)
+	y := a.NewDomain(0, 10)
+	z := a.NewDomain(0, 10)
+	w := a.NewDomain(0, 10)
+
+	a1 := PredLowerBound(x, 5)
+	a2 := PredLowerBound(y, 5) // irrelevant assumption
+	a3 := PredEqual(z, 3)
+
+	assumpSet := map[Predicate]bool{a1: true, a2: true, a3: true}
+
+	a.NewDecisionLevel()
+	a.PostDecision(a1)
+	a.NewDecisionLevel()
+	a.PostDecision(a2)
+	a.NewDecisionLevel()
+	a.PostDecision(a3)
+	// Derive [w >= 8] from {a1, [z >= 3]}.
+	a.Post(PredLowerBound(w, 8), a.Reasons().PushTwo(a1, PredLowerBound(z, 3)))
+
+	// Conflict on {[w >= 8], [z <= 3]} -> depends only on a1 and a3 (not a2!).
+	core := res.AnalyzeAssumptionsConflict(a, np, []Predicate{
+		PredLowerBound(w, 8),
+		PredUpperBound(z, 3),
+	}, assumpSet)
+
+	if len(core) != 2 {
+		t.Fatalf("expected 2-element UNSAT core {a1, a3}, got %v", core)
+	}
+	hasA1, hasA3 := false, false
+	for _, p := range core {
+		if p == a1 {
+			hasA1 = true
+		}
+		if p == a3 {
+			hasA3 = true
+		}
+		if p == a2 {
+			t.Fatalf("irrelevant assumption %s must not be in UNSAT core", a2)
+		}
+	}
+	if !hasA1 || !hasA3 {
+		t.Fatalf("core missing expected assumptions: %v", core)
+	}
+}

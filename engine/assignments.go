@@ -25,8 +25,9 @@ type DomainObserver interface {
 }
 
 // TrailEntry records a single atomic domain tightening on Assignments's trail.
-// Equalities are decomposed into PredGE and PredLE, so trail entries only hold
-// PredGE, PredLE, or PredNE predicates.
+// An interior equality assignment (where both lb and ub tighten simultaneously)
+// is stored as a single PredEQ entry; single-bound tightenings and holes are
+// stored as PredGE, PredLE, or PredNE.
 type TrailEntry struct {
 	Pred       Predicate
 	Reason     ReasonRef
@@ -115,10 +116,14 @@ func (a *Assignments) Tracker() *PredicateTracker {
 }
 
 // NewDomain creates a new integer domain [lb, ub] and returns its DomainID.
-// Panics if lb > ub.
+// Panics if lb > ub or if either bound collides with the int32 sentinels
+// (math.MinInt32 / math.MaxInt32).
 func (a *Assignments) NewDomain(lb, ub int32) DomainID {
 	if lb > ub {
 		panic("engine: NewDomain requires lb <= ub")
+	}
+	if lb == math.MinInt32 || ub == math.MaxInt32 {
+		panic("engine: NewDomain bounds must lie strictly inside (MinInt32, MaxInt32)")
 	}
 	id := DomainID(len(a.bounds))
 	pair := boundPair{lb: lb, ub: ub}
@@ -207,6 +212,23 @@ func (a *Assignments) BacktrackTo(level int) {
 			a.ubUpdates[dom] = ups
 			if len(ups) > 0 {
 				a.bounds[dom].ub = ups[len(ups)-1].val
+			} else {
+				a.bounds[dom].ub = a.initBounds[dom].ub
+			}
+		case PredEQ:
+			lbUps := a.lbUpdates[dom]
+			lbUps = lbUps[:len(lbUps)-1]
+			a.lbUpdates[dom] = lbUps
+			if len(lbUps) > 0 {
+				a.bounds[dom].lb = lbUps[len(lbUps)-1].val
+			} else {
+				a.bounds[dom].lb = a.initBounds[dom].lb
+			}
+			ubUps := a.ubUpdates[dom]
+			ubUps = ubUps[:len(ubUps)-1]
+			a.ubUpdates[dom] = ubUps
+			if len(ubUps) > 0 {
+				a.bounds[dom].ub = ubUps[len(ubUps)-1].val
 			} else {
 				a.bounds[dom].ub = a.initBounds[dom].ub
 			}
@@ -325,11 +347,19 @@ func (a *Assignments) VarContains(v IntVar, val int32) bool {
 		return val == v.Offset
 	}
 	diff := int64(val) - int64(v.Offset)
-	scale := int64(v.Scale)
-	if diff%scale != 0 {
-		return false
+	var q int64
+	switch v.Scale {
+	case 1:
+		q = diff
+	case -1:
+		q = -diff
+	default:
+		scale := int64(v.Scale)
+		if diff%scale != 0 {
+			return false
+		}
+		q = diff / scale
 	}
-	q := diff / scale
 	if q < math.MinInt32 || q > math.MaxInt32 {
 		return false
 	}
@@ -468,7 +498,7 @@ func (a *Assignments) UpdateInfo(p Predicate) (dl, trailPos int32, ok bool) {
 		// Check explicit holes before current bounds: a hole skipped by a later
 		// bound update appears in that bound's reason, so returning the bound's
 		// trailPos would create a cycle in the implication graph.
-		if m := a.holes[dom]; m != nil {
+		if m := a.holes[dom]; len(m) > 0 {
 			if stamp, found := m[v]; found {
 				return stamp.level, stamp.trailPos, true
 			}
@@ -502,7 +532,7 @@ func (a *Assignments) ContainsAtLevel(id DomainID, val, dl int32) bool {
 	if val < a.LowerBoundAtLevel(id, dl) || val > a.UpperBoundAtLevel(id, dl) {
 		return false
 	}
-	if m := a.holes[id]; m != nil {
+	if m := a.holes[id]; len(m) > 0 {
 		if stamp, found := m[val]; found && stamp.level <= dl {
 			return false
 		}
@@ -588,16 +618,33 @@ func (a *Assignments) postEqual(x DomainID, v int32, reason ReasonRef, isDecisio
 		return false, a.buildConflict(reason, PredNotEqual(x, v))
 	}
 
-	if v > b.lb {
-		oldLB := b.lb
-		a.pushLowerBoundEntry(x, v, reason, isDecision)
-		a.tracker.OnLowerBound(x, oldLB, v, b.ub)
-		a.notifyObserver(x, EventLowerBound, v == b.ub)
+	if v > b.lb && v < b.ub {
+		// Record a single PredEQ trail entry so both bounds share one trailPos
+		// (preserving a unique decision entry at DecisionTrailPos()).
+		pos := int32(len(a.trail))
+		dl := int32(a.decisionLevel)
+		a.bounds[x] = boundPair{lb: v, ub: v}
+		a.lbUpdates[x] = append(a.lbUpdates[x], boundUpdate{val: v, level: dl, trailPos: pos})
+		a.ubUpdates[x] = append(a.ubUpdates[x], boundUpdate{val: v, level: dl, trailPos: pos})
+		a.trail = append(a.trail, TrailEntry{
+			Pred:       PredEqual(x, v),
+			Reason:     reason,
+			Level:      dl,
+			IsDecision: isDecision,
+		})
+		a.tracker.OnLowerBound(x, b.lb, v, b.ub)
+		a.tracker.OnUpperBound(x, v, b.ub, v)
+		a.notifyObserver(x, EventBounds, true)
+		return true, nil
 	}
-	if v < b.ub {
-		oldUB := b.ub
+
+	if v > b.lb {
+		a.pushLowerBoundEntry(x, v, reason, isDecision)
+		a.tracker.OnLowerBound(x, b.lb, v, b.ub)
+		a.notifyObserver(x, EventLowerBound, true)
+	} else if v < b.ub {
 		a.pushUpperBoundEntry(x, v, reason, isDecision)
-		a.tracker.OnUpperBound(x, v, oldUB, v)
+		a.tracker.OnUpperBound(x, v, b.ub, v)
 		a.notifyObserver(x, EventUpperBound, true)
 	}
 	return true, nil
@@ -631,15 +678,14 @@ func (a *Assignments) postNotEqual(x DomainID, v int32, reason ReasonRef, isDeci
 }
 
 // removeLowerBoundary removes v == lb(x) < ub(x). When [x >= v] holds at root
-// level 0 (and reason is not a NogoodReason), this delegates directly to
-// [x >= v+1]; when [x >= v] holds at a higher level, [x >= v] must be included
-// in the explanation to keep learned nogoods sound.
+// level 0 (and reason is neither a decision nor a NogoodReason), this delegates
+// directly to [x >= v+1]; when [x >= v] holds at a higher level, [x >= v] is
+// combined into the explanation to keep learned nogoods sound.
 func (a *Assignments) removeLowerBoundary(x DomainID, v, ub int32, reason ReasonRef, isDecision bool) (bool, []Predicate) {
-	lbLevel := a.currentLBLevel(x)
-	if lbLevel == 0 && !reason.IsNogood() {
-		return a.postLowerBound(x, v+1, reason, isDecision)
-	}
 	if !isDecision && !reason.IsNogood() {
+		if a.currentLBLevel(x) == 0 {
+			return a.postLowerBound(x, v+1, reason, false)
+		}
 		combined := a.combineReasonWith(reason, PredLowerBound(x, v))
 		return a.postLowerBound(x, v+1, combined, false)
 	}
@@ -657,11 +703,10 @@ func (a *Assignments) removeLowerBoundary(x DomainID, v, ub int32, reason Reason
 
 // removeUpperBoundary is the symmetric counterpart of removeLowerBoundary for v == ub(x).
 func (a *Assignments) removeUpperBoundary(x DomainID, lb, v int32, reason ReasonRef, isDecision bool) (bool, []Predicate) {
-	ubLevel := a.currentUBLevel(x)
-	if ubLevel == 0 && !reason.IsNogood() {
-		return a.postUpperBound(x, v-1, reason, isDecision)
-	}
 	if !isDecision && !reason.IsNogood() {
+		if a.currentUBLevel(x) == 0 {
+			return a.postUpperBound(x, v-1, reason, false)
+		}
 		combined := a.combineReasonWith(reason, PredUpperBound(x, v))
 		return a.postUpperBound(x, v-1, combined, false)
 	}
@@ -794,7 +839,7 @@ func (a *Assignments) updateInfoLE(x DomainID, v int32) (dl, trailPos int32, ok 
 
 func (a *Assignments) hasHole(x DomainID, v int32) bool {
 	m := a.holes[x]
-	if m == nil {
+	if len(m) == 0 {
 		return false
 	}
 	_, ok := m[v]

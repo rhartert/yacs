@@ -27,7 +27,7 @@ func (rs *ResetSet) Add(v int) {
 		return
 	}
 	if v >= len(rs.stamps) {
-		rs.EnsureCapacity(v + 1)
+		rs.grow(v + 1)
 	}
 	rs.stamps[v] = rs.gen
 }
@@ -55,8 +55,15 @@ func (rs *ResetSet) EnsureCapacity(n int) {
 	if rs.gen == 0 {
 		rs.gen = 1
 	}
-	if n <= len(rs.stamps) {
-		return
+	if n > len(rs.stamps) {
+		rs.grow(n)
+	}
+}
+
+//go:noinline
+func (rs *ResetSet) grow(n int) {
+	if rs.gen == 0 {
+		rs.gen = 1
 	}
 	if n <= cap(rs.stamps) {
 		oldLen := len(rs.stamps)

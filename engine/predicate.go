@@ -167,28 +167,22 @@ func (p Predicate) IsConst() bool {
 // involution (p.Not().Not() == p): [x >= v] negates to [x <= v-1], [x == v]
 // negates to [x != v], and TruePredicate negates to FalsePredicate.
 func (p Predicate) Not() Predicate {
-	dom := p.Domain()
+	dom := DomainID(p >> domainShift)
 	if dom.isSentinel() {
-		switch dom {
-		case trueDomain:
-			return FalsePredicate
-		case falseDomain:
-			return TruePredicate
-		default:
+		if dom == NoDomain {
 			return NoPredicate
 		}
+		// trueDomain (0x3FFFFFFE) ^ 3 == falseDomain (0x3FFFFFFD), and vice versa.
+		return Predicate(uint64(dom^3) << domainShift)
 	}
-	val := p.Value()
-	switch p.Kind() {
-	case PredGE:
-		return NewPredicate(dom, PredLE, val-1)
-	case PredLE:
-		return NewPredicate(dom, PredGE, val+1)
-	case PredEQ:
-		return NewPredicate(dom, PredNE, val)
-	default:
-		return NewPredicate(dom, PredEQ, val)
+	kind := PredicateKind((p >> kindShift) & kindMask)
+	val := int32(uint32(p))
+	if kind <= PredLE {
+		// PredGE (0) -> val - 1; PredLE (1) -> val + 1.
+		val += int32(kind)*2 - 1
 	}
+	// PredGE(0)^1 == PredLE(1) and PredEQ(2)^1 == PredNE(3).
+	return Predicate(uint64(uint32(val)) | (uint64(kind^1) << kindShift) | (uint64(dom) << domainShift))
 }
 
 // String formats p in human-readable form (e.g., "[x0 >= 5]" or "true").

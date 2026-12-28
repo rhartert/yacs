@@ -57,6 +57,12 @@ func (v IntVar) GE(val int32) Predicate {
 		return constBoolPredicate(v.Offset >= val)
 	}
 	diff := int64(val) - int64(v.Offset)
+	switch v.Scale {
+	case 1:
+		return clampedGE(v.ID, diff)
+	case -1:
+		return clampedLE(v.ID, -diff)
+	}
 	if v.Scale > 0 {
 		return clampedGE(v.ID, ceilDivInt64(diff, int64(v.Scale)))
 	}
@@ -70,6 +76,12 @@ func (v IntVar) LE(val int32) Predicate {
 		return constBoolPredicate(v.Offset <= val)
 	}
 	diff := int64(val) - int64(v.Offset)
+	switch v.Scale {
+	case 1:
+		return clampedLE(v.ID, diff)
+	case -1:
+		return clampedGE(v.ID, -diff)
+	}
 	if v.Scale > 0 {
 		return clampedLE(v.ID, floorDivInt64(diff, int64(v.Scale)))
 	}
@@ -83,11 +95,19 @@ func (v IntVar) EQ(val int32) Predicate {
 		return constBoolPredicate(v.Offset == val)
 	}
 	diff := int64(val) - int64(v.Offset)
-	scale := int64(v.Scale)
-	if diff%scale != 0 {
-		return FalsePredicate
+	var q int64
+	switch v.Scale {
+	case 1:
+		q = diff
+	case -1:
+		q = -diff
+	default:
+		scale := int64(v.Scale)
+		if diff%scale != 0 {
+			return FalsePredicate
+		}
+		q = diff / scale
 	}
-	q := diff / scale
 	// Leave ±1 headroom inside int32 so Predicate.Not() never overflows.
 	if q < math.MinInt32+1 || q > math.MaxInt32-1 {
 		return FalsePredicate
@@ -162,13 +182,14 @@ func constBoolPredicate(cond bool) Predicate {
 	return FalsePredicate
 }
 
-// clampedGE/clampedLE clamp bounds to [MinInt32+1, MaxInt32-1] so Predicate.Not()
-// (which adds or subtracts 1) never overflows int32.
+// clampedGE/clampedLE clamp bounds relative to the valid domain range
+// [MinInt32+1, MaxInt32-1] so GE(t).Not() == LE(t-1) holds everywhere and
+// neither p nor p.Not() can ever produce a math.MinInt32/math.MaxInt32 sentinel.
 func clampedGE(id DomainID, bound int64) Predicate {
 	if bound > math.MaxInt32-1 {
 		return FalsePredicate
 	}
-	if bound < math.MinInt32+1 {
+	if bound <= math.MinInt32+1 {
 		return TruePredicate
 	}
 	return PredLowerBound(id, int32(bound))
@@ -178,7 +199,7 @@ func clampedLE(id DomainID, bound int64) Predicate {
 	if bound < math.MinInt32+1 {
 		return FalsePredicate
 	}
-	if bound > math.MaxInt32-1 {
+	if bound >= math.MaxInt32-1 {
 		return TruePredicate
 	}
 	return PredUpperBound(id, int32(bound))

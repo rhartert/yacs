@@ -359,7 +359,9 @@ func (np *NogoodPropagator) propagateWatchList(a *Assignments, pid PredicateID) 
 	for i := 0; i < len(ws); i++ {
 		w := ws[i]
 		if a.IsFalse(w.guard) {
-			ws[keep] = w
+			if keep != i {
+				ws[keep] = w
+			}
 			keep++
 			continue
 		}

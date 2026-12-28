@@ -50,7 +50,7 @@ type Assignments struct {
 	initBounds []boundPair
 	lbUpdates  [][]boundUpdate
 	ubUpdates  [][]boundUpdate
-	holes      []map[int32]updateStamp
+	holes      []map[int32]holeStamp
 
 	trail         []TrailEntry
 	trailLevels   []int // trailLevels[k] is len(trail) at end of level k (start of level k+1)
@@ -76,9 +76,20 @@ type boundUpdate struct {
 	trailPos int32
 }
 
-type updateStamp struct {
-	level    int32
-	trailPos int32
+// holeStamp packs (level int32, trailPos+1 int32) into a single non-zero uint64
+// so a single-value map lookup a.holes[dom][v] != 0 tests hole membership in O(1).
+type holeStamp uint64
+
+func makeHoleStamp(level, trailPos int32) holeStamp {
+	return holeStamp((uint64(uint32(level)) << 32) | uint64(uint32(trailPos)+1))
+}
+
+func (s holeStamp) level() int32 {
+	return int32(s >> 32)
+}
+
+func (s holeStamp) trailPos() int32 {
+	return int32(uint32(s)) - 1
 }
 
 // NewAssignments initializes an empty Assignments store with synchronized
@@ -446,13 +457,43 @@ func (a *Assignments) Eval(p Predicate) TruthValue {
 }
 
 // IsTrue reports whether p is currently entailed.
+// Kept within Go's inline budget so hot nogood watch checks avoid call overhead:
+// p >= FalsePredicate matches all sentinel predicates (False < True < No), and
+// a.holes[dom][v] != 0 safely returns false for nil hole maps.
 func (a *Assignments) IsTrue(p Predicate) bool {
-	return a.Eval(p) == TruthTrue
+	if p >= FalsePredicate {
+		return p == TruePredicate
+	}
+	b := a.bounds[p>>domainShift]
+	v := int32(p)
+	switch p & (kindMask << kindShift) {
+	case Predicate(PredGE) << kindShift:
+		return b.lb >= v
+	case Predicate(PredLE) << kindShift:
+		return b.ub <= v
+	case Predicate(PredEQ) << kindShift:
+		return b == boundPair{lb: v, ub: v}
+	}
+	return v < b.lb || v > b.ub || a.holes[p>>domainShift][v] != 0
 }
 
 // IsFalse reports whether p is currently falsified.
+// Kept within Go's inline budget so hot nogood watch checks avoid call overhead.
 func (a *Assignments) IsFalse(p Predicate) bool {
-	return a.Eval(p) == TruthFalse
+	if p >= FalsePredicate {
+		return p == FalsePredicate
+	}
+	b := a.bounds[p>>domainShift]
+	v := int32(p)
+	switch p & (kindMask << kindShift) {
+	case Predicate(PredGE) << kindShift:
+		return b.ub < v
+	case Predicate(PredLE) << kindShift:
+		return b.lb > v
+	case Predicate(PredNE) << kindShift:
+		return b == boundPair{lb: v, ub: v}
+	}
+	return v < b.lb || v > b.ub || a.holes[p>>domainShift][v] != 0
 }
 
 // IsUnknown reports whether p is neither entailed nor falsified.
@@ -500,7 +541,7 @@ func (a *Assignments) UpdateInfo(p Predicate) (dl, trailPos int32, ok bool) {
 		// trailPos would create a cycle in the implication graph.
 		if m := a.holes[dom]; len(m) > 0 {
 			if stamp, found := m[v]; found {
-				return stamp.level, stamp.trailPos, true
+				return stamp.level(), stamp.trailPos(), true
 			}
 		}
 		b := a.bounds[dom]
@@ -533,7 +574,7 @@ func (a *Assignments) ContainsAtLevel(id DomainID, val, dl int32) bool {
 		return false
 	}
 	if m := a.holes[id]; len(m) > 0 {
-		if stamp, found := m[val]; found && stamp.level <= dl {
+		if stamp, found := m[val]; found && stamp.level() <= dl {
 			return false
 		}
 	}
@@ -782,9 +823,9 @@ func (a *Assignments) pushHoleEntry(x DomainID, v int32, reason ReasonRef, isDec
 	pos := int32(len(a.trail))
 	dl := int32(a.decisionLevel)
 	if a.holes[x] == nil {
-		a.holes[x] = make(map[int32]updateStamp, 4)
+		a.holes[x] = make(map[int32]holeStamp, 4)
 	}
-	a.holes[x][v] = updateStamp{level: dl, trailPos: pos}
+	a.holes[x][v] = makeHoleStamp(dl, pos)
 	a.trail = append(a.trail, TrailEntry{
 		Pred:       PredNotEqual(x, v),
 		Reason:     reason,

@@ -204,6 +204,9 @@ func parseInstance(path string) (*knapsackInstance, error) {
 		maxFrac = max(maxFrac, fracDigits(rawLines[i][0]), fracDigits(rawLines[i][1]))
 	}
 
+	if maxFrac > 9 {
+		return nil, fmt.Errorf("fractional precision %d exceeds supported maximum of 9 decimals", maxFrac)
+	}
 	scale := pow10(maxFrac)
 	capVal, err := parseScaledInt32(rawLines[0][1], maxFrac)
 	if err != nil {
@@ -243,6 +246,13 @@ func fracDigits(s string) int {
 }
 
 func parseScaledInt32(s string, decimals int) (int32, error) {
+	if decimals < 0 || decimals > 9 {
+		return 0, fmt.Errorf("decimal precision %d out of supported range [0, 9]", decimals)
+	}
+	if strings.HasPrefix(s, "-") {
+		return 0, fmt.Errorf("negative value %q not supported", s)
+	}
+
 	intPart, fracPart, hasDot := strings.Cut(s, ".")
 	whole, err := strconv.ParseInt(intPart, 10, 64)
 	if err != nil {
@@ -255,6 +265,11 @@ func parseScaledInt32(s string, decimals int) (int32, error) {
 		if len(fracPart) > decimals {
 			return 0, fmt.Errorf("precision exceeds %d decimals", decimals)
 		}
+		for i := range len(fracPart) {
+			if fracPart[i] < '0' || fracPart[i] > '9' {
+				return 0, fmt.Errorf("invalid fractional digits %q", fracPart)
+			}
+		}
 		if len(fracPart) > 0 {
 			padded := fracPart + strings.Repeat("0", decimals-len(fracPart))
 			frac, err = strconv.ParseInt(padded, 10, 64)
@@ -264,7 +279,11 @@ func parseScaledInt32(s string, decimals int) (int32, error) {
 		}
 	}
 
-	scaled := whole*pow10(decimals) + frac
+	factor := pow10(decimals)
+	if whole < 0 || whole > (math.MaxInt32-1)/factor {
+		return 0, fmt.Errorf("scaled value %q out of int32 range", s)
+	}
+	scaled := whole*factor + frac
 	if scaled < 0 || scaled > math.MaxInt32-1 {
 		return 0, fmt.Errorf("scaled value %d out of int32 range", scaled)
 	}

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for coding agents working in **YACS (Yet Another CP Solver)** (`github.com/rhartert/yacs`), a Pumpkin-style CP-native CDCL (LCG) solver in Go with zero external dependencies.
+Guidance for coding agents working in **YACS (Yet Another CP Solver)** (`github.com/rhartert/yacs`), a CP-native CDCL (LCG) solver in Go with zero external dependencies.
 
 ## Repository Layout
 

@@ -1,6 +1,6 @@
 # YACS — Yet Another CP Solver
 
-**YACS** is a Pumpkin-style **CP-native CDCL (Lazy Clause Generation)** constraint programming solver written in pure Go with **zero external dependencies**.
+**YACS** is a **CP-native CDCL (Lazy Clause Generation)** constraint programming solver written in pure Go with **zero external dependencies**.
 
 ## Architecture
 

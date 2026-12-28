@@ -437,7 +437,7 @@ func TestAllDifferentBruteForceOracle(t *testing.T) {
 }
 
 func TestAllDifferentZeroAllocSortAndBuildRanks(t *testing.T) {
-	// Exercise both small (insertion sort) and >16 (heapsort) paths with 0 allocations.
+	// Verify sortIndicesAsc allocates zero times across small and larger slices.
 	for _, n := range []int{8, 24} {
 		idx := make([]int, n)
 		keys := make([]int64, n)

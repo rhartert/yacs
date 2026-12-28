@@ -1,7 +1,9 @@
 package propagators
 
 import (
+	"cmp"
 	"errors"
+	"slices"
 
 	"github.com/rhartert/yacs/engine"
 )
@@ -521,42 +523,7 @@ func lastRectStartingBefore(profile []profileRect, t int64) int {
 
 // sortSweepEvents sorts events in place by ascending time with zero allocations.
 func sortSweepEvents(ev []sweepEvent) {
-	n := len(ev)
-	if n <= 16 {
-		for i := 1; i < n; i++ {
-			cur := ev[i]
-			j := i - 1
-			for j >= 0 && ev[j].time > cur.time {
-				ev[j+1] = ev[j]
-				j--
-			}
-			ev[j+1] = cur
-		}
-		return
-	}
-
-	for start := n/2 - 1; start >= 0; start-- {
-		siftDownEvents(ev, start, n)
-	}
-	for end := n - 1; end > 0; end-- {
-		ev[0], ev[end] = ev[end], ev[0]
-		siftDownEvents(ev, 0, end)
-	}
-}
-
-func siftDownEvents(ev []sweepEvent, root, end int) {
-	for {
-		child := 2*root + 1
-		if child >= end {
-			return
-		}
-		if child+1 < end && ev[child+1].time > ev[child].time {
-			child++
-		}
-		if ev[root].time >= ev[child].time {
-			return
-		}
-		ev[root], ev[child] = ev[child], ev[root]
-		root = child
-	}
+	slices.SortFunc(ev, func(a, b sweepEvent) int {
+		return cmp.Compare(a.time, b.time)
+	})
 }

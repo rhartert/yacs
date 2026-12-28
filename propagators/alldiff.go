@@ -1,6 +1,7 @@
 package propagators
 
 import (
+	"cmp"
 	"slices"
 
 	"github.com/rhartert/yacs/engine"
@@ -464,46 +465,9 @@ func pathSet(a []int, start, end, to int) {
 	}
 }
 
-// sortIndicesAsc sorts idx in place by ascending keys[idx[k]] with zero allocations
-// (insertion sort for small slices, heapsort for guaranteed O(n log n) worst case).
+// sortIndicesAsc sorts idx in place by ascending keys[idx[k]] with zero allocations.
 func sortIndicesAsc(idx []int, keys []int64) {
-	n := len(idx)
-	if n <= 16 {
-		for i := 1; i < n; i++ {
-			v := idx[i]
-			kv := keys[v]
-			j := i - 1
-			for j >= 0 && keys[idx[j]] > kv {
-				idx[j+1] = idx[j]
-				j--
-			}
-			idx[j+1] = v
-		}
-		return
-	}
-
-	for start := n/2 - 1; start >= 0; start-- {
-		siftDownAsc(idx, keys, start, n)
-	}
-	for end := n - 1; end > 0; end-- {
-		idx[0], idx[end] = idx[end], idx[0]
-		siftDownAsc(idx, keys, 0, end)
-	}
-}
-
-func siftDownAsc(idx []int, keys []int64, root, end int) {
-	for {
-		child := 2*root + 1
-		if child >= end {
-			return
-		}
-		if child+1 < end && keys[idx[child+1]] > keys[idx[child]] {
-			child++
-		}
-		if keys[idx[root]] >= keys[idx[child]] {
-			return
-		}
-		idx[root], idx[child] = idx[child], idx[root]
-		root = child
-	}
+	slices.SortFunc(idx, func(a, b int) int {
+		return cmp.Compare(keys[a], keys[b])
+	})
 }

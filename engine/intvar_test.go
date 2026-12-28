@@ -158,6 +158,32 @@ func TestIntVarConstAndOverflowClamping(t *testing.T) {
 	if negShifted.LE(math.MaxInt32) != TruePredicate {
 		t.Fatalf("expected TruePredicate for huge upper overflow, got %v", negShifted.LE(math.MaxInt32))
 	}
+
+	// Extreme int32 boundary checks: GE(t).Not() == LE(t-1) must hold and neither
+	// predicate nor its negation may collide with PredicateTracker sentinels.
+	tr := NewTrail()
+	pt := NewPredicateTracker(tr)
+	pt.AddVariable()
+	views := []IntVar{
+		NewIntVar(0),
+		NewIntVar(0).Negate(),
+		NewIntVar(0).ScaleBy(2).OffsetBy(3),
+		NewIntVar(0).ScaleBy(-2).OffsetBy(-3),
+	}
+	targets := []int32{math.MinInt32 + 1, math.MinInt32 + 2, math.MaxInt32 - 1, math.MaxInt32}
+	for _, v := range views {
+		for _, target := range targets {
+			ge := v.GE(target)
+			lePrev := v.LE(target - 1)
+			if ge.Not() != lePrev {
+				t.Fatalf("v=%+v target=%d: GE.Not()=%v != LE(t-1)=%v", v, target, ge.Not(), lePrev)
+			}
+			for _, p := range []Predicate{ge, ge.Not(), v.LE(target), v.LE(target).Not(), v.EQ(target), v.NE(target)} {
+				// Must never panic on sentinel collision.
+				pt.Track(p, MinVal, MaxVal)
+			}
+		}
+	}
 }
 
 func TestBoolVar(t *testing.T) {

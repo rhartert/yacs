@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"math"
 	"math/rand"
 	"testing"
 )
@@ -67,6 +68,33 @@ func TestPredicateTrackerEdgeCases(t *testing.T) {
 	if len(got) != 1 || got[0] != idNE5 {
 		t.Fatalf("after OnHole(5): got %v, want [%v]", got, idNE5)
 	}
+
+	// Symmetric upper-bound edge case: shrink ub 10 -> 5 (maxIdx lands on 5),
+	// then shrink ub 5 -> 4 -> maxIdx was sitting on oldUB=5, so [x != 5] MUST fire!
+	tr.NewLevel()
+	pt.OnUpperBound(x, 0, 10, 5)
+	got = pt.DrainPending(nil)
+	if len(got) != 1 || got[0] != idLE5 {
+		t.Fatalf("after ub 10->5: got %v, want [%v]", got, idLE5)
+	}
+	tr.NewLevel()
+	pt.OnUpperBound(x, 0, 5, 4)
+	got = pt.DrainPending(nil)
+	if len(got) != 1 || got[0] != idNE5 {
+		t.Fatalf("after ub 5->4: got %v, want [%v]", got, idNE5)
+	}
+
+	// Sentinel boundary termination: passing math.MaxInt32 / math.MinInt32 must terminate cleanly.
+	tr.BacktrackTo(0)
+	pt.ClearPending()
+	tr.NewLevel()
+	pt.OnLowerBound(x, 0, math.MaxInt32, math.MaxInt32)
+	pt.ClearPending()
+	tr.BacktrackTo(0)
+	tr.NewLevel()
+	pt.OnUpperBound(x, math.MinInt32, 10, math.MinInt32)
+	pt.ClearPending()
+	tr.BacktrackTo(0)
 }
 
 // TestPredicateTrackerRandomizedProperty compares PredicateTracker notifications
@@ -211,6 +239,9 @@ func TestPredicateTrackerRandomizedProperty(t *testing.T) {
 		// Verify frontier invariants hold for every variable after every step.
 		for x := DomainID(0); x < numVars; x++ {
 			vt := &pt.vars[x]
+			if len(vt.nodes) == 0 {
+				continue
+			}
 			minIdx, maxIdx := unpackFrontier(tr.GetUint64(vt.frontier))
 			if vt.nodes[minIdx].value > cur[x].lb {
 				t.Fatalf("step %d var %d: frontier invariant broken minVal=%d > lb=%d",

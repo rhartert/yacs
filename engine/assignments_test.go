@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"math"
 	"math/rand"
 	"slices"
 	"testing"
@@ -269,6 +270,138 @@ func TestAssignmentsBoundaryNotEqualSoundness(t *testing.T) {
 	if a.LowerBound(x) != 5 || !a.Contains(x, 5) || !a.Contains(x, 6) {
 		t.Fatalf("backtrack after boundary NE corrupted domain: lb=%d", a.LowerBound(x))
 	}
+
+	// Case 4: PostDecision(PredNotEqual(x, lb/ub)) at level-0 bound MUST preserve
+	// [x != v] at DecisionTrailPos() (critical for SolveWithAssumptions UNSAT cores).
+	a.BacktrackTo(0)
+	z := a.NewDomain(0, 10)
+	a.NewDecisionLevel()
+	decPos := a.DecisionTrailPos()
+	ok, _ = a.PostDecision(PredNotEqual(z, 0))
+	if !ok || a.LowerBound(z) != 1 {
+		t.Fatalf("PostDecision([z != 0]) failed: ok=%v lb=%d", ok, a.LowerBound(z))
+	}
+	if e := a.TrailEntryAt(decPos); e.Pred != PredNotEqual(z, 0) || !e.IsDecision {
+		t.Fatalf("decision at lb=0 was rewritten to %+v, want [z != 0] IsDecision=true", e)
+	}
+	a.BacktrackTo(0)
+	a.NewDecisionLevel()
+	decPos = a.DecisionTrailPos()
+	ok, _ = a.PostDecision(PredNotEqual(z, 10))
+	if !ok || a.UpperBound(z) != 9 {
+		t.Fatalf("PostDecision([z != 10]) failed: ok=%v ub=%d", ok, a.UpperBound(z))
+	}
+	if e := a.TrailEntryAt(decPos); e.Pred != PredNotEqual(z, 10) || !e.IsDecision {
+		t.Fatalf("decision at ub=10 was rewritten to %+v, want [z != 10] IsDecision=true", e)
+	}
+
+	// Case 5: Symmetric upper-boundary NE (level-0 delegation, level > 0 eager combined, NogoodReason).
+	a.BacktrackTo(0)
+	u := a.NewDomain(0, 10)
+	pos0 := a.TrailLen()
+	ok, _ = a.Post(PredNotEqual(u, 10), NoReason)
+	if !ok || a.UpperBound(u) != 9 || a.TrailEntryAt(pos0).Pred != PredUpperBound(u, 9) {
+		t.Fatalf("level-0 upper boundary NE failed: ub=%d entry=%+v", a.UpperBound(u), a.TrailEntryAt(pos0))
+	}
+	a.NewDecisionLevel()
+	a.PostDecision(PredUpperBound(u, 6))
+	a.PostDecision(PredLowerBound(y, 3))
+	a.NewDecisionLevel()
+	ru := a.Reasons().PushSingle(PredLowerBound(y, 3))
+	pos1 := a.TrailLen()
+	ok, _ = a.Post(PredNotEqual(u, 6), ru)
+	if !ok || a.UpperBound(u) != 5 {
+		t.Fatalf("level-2 upper boundary NE failed: ub=%d", a.UpperBound(u))
+	}
+	wantUpperReason := []Predicate{PredLowerBound(y, 3), PredUpperBound(u, 6)}
+	if eu := a.TrailEntryAt(pos1); eu.Pred != PredUpperBound(u, 5) || !slices.Equal(a.Reasons().Slice(eu.Reason), wantUpperReason) {
+		t.Fatalf("upper boundary NE entry=%+v reason=%v", eu, a.Reasons().Slice(eu.Reason))
+	}
+	ngRefUB := NogoodReason(22, 0)
+	pos2 := a.TrailLen()
+	ok, _ = a.Post(PredNotEqual(u, 5), ngRefUB)
+	if !ok || a.UpperBound(u) != 4 || a.TrailLen() != pos2+2 {
+		t.Fatalf("NogoodReason upper boundary NE failed: ub=%d added=%d", a.UpperBound(u), a.TrailLen()-pos2)
+	}
+	if eu1 := a.TrailEntryAt(pos2); eu1.Pred != PredNotEqual(u, 5) || eu1.Reason != ngRefUB {
+		t.Fatalf("unexpected upper NogoodReason entry: %+v", eu1)
+	}
+	a.BacktrackTo(1)
+	if a.UpperBound(u) != 6 || !a.Contains(u, 6) || !a.Contains(u, 5) {
+		t.Fatalf("backtrack after upper boundary NE corrupted domain: ub=%d", a.UpperBound(u))
+	}
+}
+
+func TestAssignmentsInteriorEqualDecision(t *testing.T) {
+	a := NewAssignments()
+	obs := &recordingObserver{}
+	a.SetObserver(obs)
+	x := a.NewDomain(0, 10)
+
+	idGE := a.Tracker().Track(PredLowerBound(x, 5), 0, 10)
+	idLE := a.Tracker().Track(PredUpperBound(x, 5), 0, 10)
+	idEQ := a.Tracker().Track(PredEqual(x, 5), 0, 10)
+	idNE3 := a.Tracker().Track(PredNotEqual(x, 3), 0, 10)
+	idNE7 := a.Tracker().Track(PredNotEqual(x, 7), 0, 10)
+
+	a.NewDecisionLevel()
+	decPos := a.DecisionTrailPos()
+	ok, conflict := a.PostDecision(PredEqual(x, 5))
+	if !ok || conflict != nil {
+		t.Fatalf("PostDecision([x == 5]) failed: %v", conflict)
+	}
+
+	// Must produce exactly ONE IsDecision entry at DecisionTrailPos().
+	if a.TrailLen() != decPos+1 {
+		t.Fatalf("expected 1 trail entry for interior PredEQ decision, got %d", a.TrailLen()-decPos)
+	}
+	e := a.TrailEntryAt(decPos)
+	if e.Pred != PredEqual(x, 5) || !e.IsDecision || e.Reason != NoReason {
+		t.Fatalf("unexpected decision entry: %+v", e)
+	}
+
+	// UpdateInfo for GE, LE, EQ, and NE must all resolve to (1, decPos, true).
+	for _, p := range []Predicate{
+		PredLowerBound(x, 5), PredLowerBound(x, 2),
+		PredUpperBound(x, 5), PredUpperBound(x, 8),
+		PredEqual(x, 5), PredNotEqual(x, 3), PredNotEqual(x, 7),
+	} {
+		if dl, pos, infoOK := a.UpdateInfo(p); !infoOK || dl != 1 || pos != int32(decPos) {
+			t.Fatalf("UpdateInfo(%v) = (%d, %d, %v), want (1, %d, true)", p, dl, pos, infoOK, decPos)
+		}
+	}
+
+	// Tracker must fire GE5, LE5, EQ5, NE3, NE7; observer must receive EventBounds|EventAssign.
+	notified := make(map[PredicateID]bool)
+	for _, id := range a.Tracker().DrainPending(nil) {
+		notified[id] = true
+	}
+	for _, wantID := range []PredicateID{idGE, idLE, idEQ, idNE3, idNE7} {
+		if !notified[wantID] {
+			t.Fatalf("tracker missed notification for %v", a.Tracker().PredicateOf(wantID))
+		}
+	}
+	if len(obs.events) != 1 || obs.events[0].ev != (EventBounds|EventAssign) {
+		t.Fatalf("observer events = %+v, want [EventBounds|EventAssign]", obs.events)
+	}
+
+	// Backtrack must restore both bounds cleanly.
+	a.BacktrackTo(0)
+	if a.LowerBound(x) != 0 || a.UpperBound(x) != 10 {
+		t.Fatalf("after backtrack(0): bounds=[%d, %d], want [0, 10]", a.LowerBound(x), a.UpperBound(x))
+	}
+
+	// NewDomain must reject sentinel bounds.
+	for _, bad := range [][2]int32{{math.MinInt32, 0}, {0, math.MaxInt32}, {5, 4}} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("NewDomain(%d, %d) did not panic", bad[0], bad[1])
+				}
+			}()
+			a.NewDomain(bad[0], bad[1])
+		}()
+	}
 }
 
 func TestAssignmentsUpdateInfoAndLevelBounds(t *testing.T) {
@@ -407,11 +540,18 @@ func TestAssignmentsRandomizedInvariants(t *testing.T) {
 
 			var ok bool
 			var conflict []Predicate
-			switch rng.Intn(3) {
+			switch rng.Intn(4) {
 			case 0:
 				ok, conflict = a.PostDecision(p)
 			case 1:
 				ok, conflict = a.Post(p, NogoodReason(uint32(step), 0))
+			case 2:
+				// Exercise eager ReasonRef using an already-true trail predicate if present.
+				ref := NoReason
+				if a.TrailLen() > 0 {
+					ref = a.Reasons().PushSingle(a.TrailEntryAt(rng.Intn(a.TrailLen())).Pred)
+				}
+				ok, conflict = a.Post(p, ref)
 			default:
 				ok, conflict = a.Post(p, NoReason)
 			}

@@ -1,4 +1,4 @@
-package propagators
+package cumulative
 
 import (
 	"cmp"
@@ -8,21 +8,12 @@ import (
 	"github.com/rhartert/yacs/engine"
 )
 
-// Task describes a single non-preemptive resource-consuming activity for
-// cumulative scheduling: it occupies Demand units of resource over [Start, Start + Duration).
-// Demands are assumed non-negative; Duration must be >= 0.
-type Task struct {
-	Start    engine.IntVar
-	Duration int32
-	Demand   engine.IntVar
-}
-
-// TimeTableGHS enforces the global cumulative constraint
+// TimeTableSweep enforces the global cumulative constraint
 //
 //	∀ t ∈ Z: Σ_{i : start_i <= t < start_i + dur_i} demand_i <= capacity
 //
-// using the Gay-Hartert-Schaus sweep-line mandatory-part profile with O(1)
-// lifted interval explanations:
+// using a stateless sweep-line mandatory-part profile with O(1) lifted interval
+// explanations:
 //
 //   - A task i has a mandatory part [lst_i, earliestEnd_i) whenever dur_i > 0,
 //     dem_i > 0, and lst_i = ub(start_i) < lb(start_i) + dur_i = earliestEnd_i.
@@ -34,7 +25,7 @@ type Task struct {
 //     explained over [lo, hi) = [min(r.end-1, est+dur_i-1), r.end) where every
 //     covering task j occupies all of [lo, hi) (and symmetrically right-to-left
 //     posting [start_i <= r.start-dur_i] explained over [r.start, max(r.start, lst)+1)).
-type TimeTableGHS struct {
+type TimeTableSweep struct {
 	tasks    []Task
 	capacity engine.IntVar
 
@@ -68,28 +59,28 @@ type profileRect struct {
 	height int64
 }
 
-// NewTimeTableGHS creates a cumulative timetable propagator over a copy of tasks.
-func NewTimeTableGHS(tasks []Task, capacity engine.IntVar) *TimeTableGHS {
+// NewTimeTableSweep creates a stateless cumulative timetable sweep propagator over a copy of tasks.
+func NewTimeTableSweep(tasks []Task, capacity engine.IntVar) *TimeTableSweep {
 	cp := make([]Task, len(tasks))
 	copy(cp, tasks)
-	return &TimeTableGHS{
+	return &TimeTableSweep{
 		tasks:    cp,
 		capacity: capacity,
 	}
 }
 
 // Priority returns engine.PriorityGlobal.
-func (p *TimeTableGHS) Priority() int {
+func (p *TimeTableSweep) Priority() int {
 	return engine.PriorityGlobal
 }
 
 // Init validates task durations, filters out inert zero-duration or
 // non-positive-demand tasks, registers watches, and allocates scratch buffers.
-func (p *TimeTableGHS) Init(ctx *engine.InitContext) error {
+func (p *TimeTableSweep) Init(ctx *engine.InitContext) error {
 	active := p.tasks[:0]
 	for _, t := range p.tasks {
 		if t.Duration < 0 {
-			return errors.New("propagators: TimeTableGHS task duration must be non-negative")
+			return errors.New("cumulative: TimeTableSweep task duration must be non-negative")
 		}
 		if t.Duration == 0 || ctx.InitUpperBound(t.Demand) <= 0 {
 			continue
@@ -128,7 +119,7 @@ func (p *TimeTableGHS) Init(ctx *engine.InitContext) error {
 // Propagate checks single-task demand bounds, builds the mandatory-part profile,
 // checks/tightens peak capacity, and runs left-to-right and right-to-left O(1)
 // interval-jump filtering on task starts.
-func (p *TimeTableGHS) Propagate(ctx *engine.PropagationContext) bool {
+func (p *TimeTableSweep) Propagate(ctx *engine.PropagationContext) bool {
 	if ctx.LowerBound(p.capacity) < 0 {
 		if !ctx.Post(varGE64(p.capacity, 0), nil) {
 			return false
@@ -167,7 +158,7 @@ func (p *TimeTableGHS) Propagate(ctx *engine.PropagationContext) bool {
 // checkSingleTaskDemands catches individual task demand overloads (dem_i > ubCap)
 // and tightens lb(capacity) >= dem_i even when no task has a mandatory part yet,
 // since every active task (dur >= 1) executes at t = start_i.
-func (p *TimeTableGHS) checkSingleTaskDemands(ctx *engine.PropagationContext, ubCap int64) bool {
+func (p *TimeTableSweep) checkSingleTaskDemands(ctx *engine.PropagationContext, ubCap int64) bool {
 	lbCap := int64(ctx.LowerBound(p.capacity))
 	for i, task := range p.tasks {
 		dem := p.dem[i]
@@ -199,7 +190,7 @@ func (p *TimeTableGHS) checkSingleTaskDemands(ctx *engine.PropagationContext, ub
 
 // buildProfile computes mandatory parts [lst_i, earliestEnd_i) and sweeps
 // sorted events into disjoint positive-height rectangles, returning (maxHeight, peakTime).
-func (p *TimeTableGHS) buildProfile(ctx *engine.PropagationContext) (maxHeight, peakTime int64) {
+func (p *TimeTableSweep) buildProfile(ctx *engine.PropagationContext) (maxHeight, peakTime int64) {
 	p.mpTasks = p.mpTasks[:0]
 	p.events = p.events[:0]
 	p.profile = p.profile[:0]
@@ -255,7 +246,7 @@ func (p *TimeTableGHS) buildProfile(ctx *engine.PropagationContext) (maxHeight, 
 
 // filterLowerBounds sweeps left-to-right per unfixed active task, jumping
 // lb(start_i) past each overloaded rectangle in a single O(1) lifted step.
-func (p *TimeTableGHS) filterLowerBounds(ctx *engine.PropagationContext, maxHeight, ubCap int64) bool {
+func (p *TimeTableSweep) filterLowerBounds(ctx *engine.PropagationContext, maxHeight, ubCap int64) bool {
 	for i, task := range p.tasks {
 		dem := p.dem[i]
 		if dem <= 0 || p.est[i] == p.lst[i] || maxHeight+dem <= ubCap {
@@ -304,7 +295,7 @@ func (p *TimeTableGHS) filterLowerBounds(ctx *engine.PropagationContext, maxHeig
 
 // filterUpperBounds is the right-to-left symmetric dual of filterLowerBounds,
 // pulling ub(start_i) left past each overloaded rectangle in a single O(1) step.
-func (p *TimeTableGHS) filterUpperBounds(ctx *engine.PropagationContext, maxHeight, ubCap int64) bool {
+func (p *TimeTableSweep) filterUpperBounds(ctx *engine.PropagationContext, maxHeight, ubCap int64) bool {
 	for i, task := range p.tasks {
 		dem := p.dem[i]
 		if dem <= 0 || p.est[i] == p.lst[i] || maxHeight+dem <= ubCap {
@@ -352,7 +343,7 @@ func (p *TimeTableGHS) filterUpperBounds(ctx *engine.PropagationContext, maxHeig
 
 // buildOverloadReason builds a minimal pointwise conflict explanation at time t
 // where a prefix of mandatory parts covering t already sums above ubCap.
-func (p *TimeTableGHS) buildOverloadReason(t, ubCap int64) []engine.Predicate {
+func (p *TimeTableSweep) buildOverloadReason(t, ubCap int64) []engine.Predicate {
 	cover, sumDem := p.collectCoveringSubset(excludeNone, t, ubCap)
 	slack := sumDem - ubCap - 1
 
@@ -365,7 +356,7 @@ func (p *TimeTableGHS) buildOverloadReason(t, ubCap int64) []engine.Predicate {
 
 // buildPeakReason explains [capacity >= maxHeight] using all mandatory parts
 // covering peakTime.
-func (p *TimeTableGHS) buildPeakReason(peakTime int64) []engine.Predicate {
+func (p *TimeTableSweep) buildPeakReason(peakTime int64) []engine.Predicate {
 	cover := p.coverBuf[:0]
 	for _, j := range p.mpTasks {
 		if p.lst[j] <= peakTime && peakTime < p.earliestEnd[j] {
@@ -384,7 +375,7 @@ func (p *TimeTableGHS) buildPeakReason(peakTime int64) []engine.Predicate {
 // [lo, hi) (either [start_i >= hi] when filterLB is true, or
 // [start_i <= lo - dur_i] otherwise) using task i's lifted bound plus a minimal
 // subset of other tasks covering all of [lo, hi) whose demands with task i exceed ubCap.
-func (p *TimeTableGHS) buildTaskFilterReason(taskIdx int, lo, hi, ubCap int64, filterLB bool) []engine.Predicate {
+func (p *TimeTableSweep) buildTaskFilterReason(taskIdx int, lo, hi, ubCap int64, filterLB bool) []engine.Predicate {
 	demI := p.dem[taskIdx]
 	cover, sumOther := p.collectCoveringSubset(taskIdx, lo, ubCap-demI)
 	slack := sumOther + demI - ubCap - 1
@@ -409,7 +400,7 @@ func (p *TimeTableGHS) buildTaskFilterReason(taskIdx int, lo, hi, ubCap int64, f
 
 // collectCoveringSubset gathers a minimal prefix of mandatory-part tasks
 // (excluding excludeIdx) covering time t whose demands strictly exceed threshold.
-func (p *TimeTableGHS) collectCoveringSubset(excludeIdx int, t, threshold int64) ([]int, int64) {
+func (p *TimeTableSweep) collectCoveringSubset(excludeIdx int, t, threshold int64) ([]int, int64) {
 	cover := p.coverBuf[:0]
 	var acc int64
 	for _, j := range p.mpTasks {
@@ -428,7 +419,7 @@ func (p *TimeTableGHS) collectCoveringSubset(excludeIdx int, t, threshold int64)
 	return cover, acc
 }
 
-func (p *TimeTableGHS) appendLiftedCapacity(
+func (p *TimeTableSweep) appendLiftedCapacity(
 	buf []engine.Predicate,
 	ubCap, slack int64,
 ) ([]engine.Predicate, int64) {
@@ -447,7 +438,7 @@ func (p *TimeTableGHS) appendLiftedCapacity(
 	return buf, slack
 }
 
-func (p *TimeTableGHS) appendLiftedDemand(
+func (p *TimeTableSweep) appendLiftedDemand(
 	buf []engine.Predicate,
 	idx int,
 	slack int64,
@@ -473,7 +464,7 @@ func (p *TimeTableGHS) appendLiftedDemand(
 
 // appendCoveringTasks appends lifted bounds asserting that each task in cover
 // occupies the entire half-open interval [lo, hi) (with [lo, lo+1) pointwise).
-func (p *TimeTableGHS) appendCoveringTasks(
+func (p *TimeTableSweep) appendCoveringTasks(
 	buf []engine.Predicate,
 	cover []int,
 	lo, hi, slack int64,

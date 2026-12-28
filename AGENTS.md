@@ -9,7 +9,7 @@ Guidance for coding agents working in **YACS (Yet Another CP Solver)** (`github.
 | `yacs.go` | Root `yacs` modeling facade combining `engine/` and `propagators/`. |
 | `yacs_test.go` | End-to-end tests: N-Queens, Knapsack (exact optima), RCPSP, differential 1UIP vs CPIP tests, and fuzzing. |
 | `engine/` | CP-native CDCL core: `Predicate`, affine `IntVar`, `Trail`, `Assignments`, `ReasonStore`, `PredicateTracker`, `NogoodPropagator`, `ResolutionResolver`, `Brancher`s, priority propagation loop, `SearchEvent` telemetry, and `Solver`. |
-| `propagators/` | Explained CP propagators: `LinearLE` (with optional guard for half-reification), `ReifiedEQ`, `NotEqual`, `AllDifferent` (forward checking + Hall intervals), `TimeTableGHS` (cumulative). |
+| `propagators/` | Explained CP propagators: `LinearLE` (with optional guard for half-reification), `ReifiedEQ`, `NotEqual`, `AllDifferent` (forward checking + Hall intervals), and `cumulative/` (`TimeTableGHS`, `TimeTableSweep`). |
 | `examples/` | Standalone runnable examples (`nqueens`, `knapsack`, `rcpsp`) and benchmark data. |
 
 ## Build, Lint & Test Commands

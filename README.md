@@ -14,7 +14,7 @@ YACS reasons directly over integer domains using atomic predicates—no SAT vari
   - `LinearLE` (with optional guard for half-reification) and slack-lifted explanations
   - `ReifiedLE`, `ReifiedEQ`, `BoolAnd`, `BoolOr`
   - `NotEqual` and `AllDifferent` (cascading forward checking + $O(n \log n)$ Lopez-Ortiz Hall-interval bounds consistency with lifted explanations)
-  - `TimeTableGHS` (Gay-Hartert-Schaus sweep-line mandatory-part cumulative propagator with O(1) lifted interval explanations)
+  - `cumulative.TimeTableGHS` (incremental Gay-Hartert-Schaus mandatory-part cumulative propagator with delta-merge, shallow undo, monotone sweeps, and O(1) lifted interval explanations) and `cumulative.TimeTableSweep` (stateless sweep-line cumulative baseline)
 
 ## Repository Layout
 
@@ -23,7 +23,7 @@ YACS reasons directly over integer domains using atomic predicates—no SAT vari
 | `yacs.go` | Root `yacs` modeling facade re-exporting core types, branchers, and `Solver`. |
 | `yacs_test.go` | End-to-end tests (N-Queens, Knapsack, RCPSP, 1UIP vs CPIP, assumptions, telemetry) and `FuzzYACS`. |
 | `engine/` | CP-native CDCL core (`Predicate`, `IntVar`, `Trail`, `Assignments`, `ReasonStore`, `PredicateTracker`, `NogoodPropagator`, `ResolutionResolver`, `Brancher`s, `Solver`). |
-| `propagators/` | Explained CP propagators (`LinearLE`, `ReifiedEQ`, `NotEqual`, `AllDifferent`, `TimeTableGHS`). |
+| `propagators/` | Explained CP propagators (`LinearLE`, `ReifiedEQ`, `NotEqual`, `AllDifferent`) and `propagators/cumulative/` (`TimeTableGHS`, `TimeTableSweep`). |
 | `examples/` | Runnable CLI examples (`nqueens`, `knapsack`, `rcpsp`) and benchmark instances. |
 
 ## Quick Usage

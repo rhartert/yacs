@@ -222,6 +222,11 @@ func (v *domainView) Trail() *Trail {
 	return v.assignments.Trail()
 }
 
+// TrailLen returns the current length of the solver's propagation trail.
+func (v *domainView) TrailLen() int {
+	return v.assignments.TrailLen()
+}
+
 // DecisionLevel returns the current search decision level.
 func (v *domainView) DecisionLevel() int {
 	return v.assignments.DecisionLevel()

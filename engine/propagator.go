@@ -1,5 +1,7 @@
 package engine
 
+import "slices"
+
 // Priority levels for propagator scheduling. Priority 0 is reserved for
 // NogoodPropagator, which always drains to fixpoint before any CP propagator.
 const (
@@ -25,9 +27,17 @@ type Propagator interface {
 // InitContext is passed to Propagator.Init to register domain event watches
 // and inspect initial variable domains.
 type InitContext struct {
-	assignments *Assignments
-	queue       *propQueue
-	propID      int
+	domainView
+	queue  *propQueue
+	propID int
+}
+
+func newInitContext(a *Assignments, q *propQueue, propID int) InitContext {
+	return InitContext{
+		domainView: domainView{assignments: a},
+		queue:      q,
+		propID:     propID,
+	}
 }
 
 // WatchLowerBound registers the propagator to wake when the lower bound of x
@@ -85,90 +95,25 @@ func (c *InitContext) WatchAssign(x IntVar) {
 // WatchDomain registers the propagator to wake on any event bit in events for
 // the underlying domain id.
 func (c *InitContext) WatchDomain(id DomainID, events DomainEvent) {
-	if id == NoDomain || events == 0 {
+	if id.isSentinel() || events == 0 {
 		return
 	}
 	c.queue.addWatch(id, events, c.propID)
-}
-
-// LowerBound returns the current lower bound of x.
-func (c *InitContext) LowerBound(x IntVar) int32 {
-	return c.assignments.VarLowerBound(x)
-}
-
-// UpperBound returns the current upper bound of x.
-func (c *InitContext) UpperBound(x IntVar) int32 {
-	return c.assignments.VarUpperBound(x)
-}
-
-// InitLowerBound returns the initial lower bound of x.
-func (c *InitContext) InitLowerBound(x IntVar) int32 {
-	return c.assignments.VarInitLowerBound(x)
-}
-
-// InitUpperBound returns the initial upper bound of x.
-func (c *InitContext) InitUpperBound(x IntVar) int32 {
-	return c.assignments.VarInitUpperBound(x)
-}
-
-// Contains reports whether val is currently in the domain of x.
-func (c *InitContext) Contains(x IntVar, val int32) bool {
-	return c.assignments.VarContains(x, val)
-}
-
-// IsAssigned reports whether x is fixed to a single value.
-func (c *InitContext) IsAssigned(x IntVar) bool {
-	return c.assignments.VarIsAssigned(x)
-}
-
-// Value returns the assigned value of x (valid when IsAssigned(x)).
-func (c *InitContext) Value(x IntVar) int32 {
-	return c.assignments.VarValue(x)
-}
-
-// IsTrue reports whether p is currently entailed.
-func (c *InitContext) IsTrue(p Predicate) bool {
-	return c.assignments.IsTrue(p)
-}
-
-// IsFalse reports whether p is currently falsified.
-func (c *InitContext) IsFalse(p Predicate) bool {
-	return c.assignments.IsFalse(p)
-}
-
-// IsUnknown reports whether p is neither entailed nor falsified.
-func (c *InitContext) IsUnknown(p Predicate) bool {
-	return c.assignments.IsUnknown(p)
-}
-
-// Eval evaluates predicate p under the current domain state.
-func (c *InitContext) Eval(p Predicate) TruthValue {
-	return c.assignments.Eval(p)
-}
-
-// Trail returns the reversible Trail synchronized with the solver's decision levels.
-func (c *InitContext) Trail() *Trail {
-	return c.assignments.Trail()
-}
-
-// DecisionLevel returns the current search decision level.
-func (c *InitContext) DecisionLevel() int {
-	return c.assignments.DecisionLevel()
 }
 
 // PropagationContext provides domain queries, explained predicate posting, and
 // conflict reporting to a running Propagator. It owns a reusable conflict
 // buffer to avoid per-conflict allocations.
 type PropagationContext struct {
-	assignments *Assignments
+	domainView
 	conflict    []Predicate
 	hasConflict bool
 }
 
 func newPropagationContext(a *Assignments) PropagationContext {
 	return PropagationContext{
-		assignments: a,
-		conflict:    make([]Predicate, 0, 16),
+		domainView: domainView{assignments: a},
+		conflict:   make([]Predicate, 0, 16),
 	}
 }
 
@@ -202,71 +147,6 @@ func (c *PropagationContext) Conflict(reason []Predicate) bool {
 	return false
 }
 
-// LowerBound returns the current lower bound of x.
-func (c *PropagationContext) LowerBound(x IntVar) int32 {
-	return c.assignments.VarLowerBound(x)
-}
-
-// UpperBound returns the current upper bound of x.
-func (c *PropagationContext) UpperBound(x IntVar) int32 {
-	return c.assignments.VarUpperBound(x)
-}
-
-// InitLowerBound returns the initial lower bound of x.
-func (c *PropagationContext) InitLowerBound(x IntVar) int32 {
-	return c.assignments.VarInitLowerBound(x)
-}
-
-// InitUpperBound returns the initial upper bound of x.
-func (c *PropagationContext) InitUpperBound(x IntVar) int32 {
-	return c.assignments.VarInitUpperBound(x)
-}
-
-// Contains reports whether val is currently in the domain of x.
-func (c *PropagationContext) Contains(x IntVar, val int32) bool {
-	return c.assignments.VarContains(x, val)
-}
-
-// IsAssigned reports whether x is fixed to a single value.
-func (c *PropagationContext) IsAssigned(x IntVar) bool {
-	return c.assignments.VarIsAssigned(x)
-}
-
-// Value returns the assigned value of x (valid when IsAssigned(x)).
-func (c *PropagationContext) Value(x IntVar) int32 {
-	return c.assignments.VarValue(x)
-}
-
-// IsTrue reports whether p is currently entailed.
-func (c *PropagationContext) IsTrue(p Predicate) bool {
-	return c.assignments.IsTrue(p)
-}
-
-// IsFalse reports whether p is currently falsified.
-func (c *PropagationContext) IsFalse(p Predicate) bool {
-	return c.assignments.IsFalse(p)
-}
-
-// IsUnknown reports whether p is neither entailed nor falsified.
-func (c *PropagationContext) IsUnknown(p Predicate) bool {
-	return c.assignments.IsUnknown(p)
-}
-
-// Eval evaluates predicate p under the current domain state.
-func (c *PropagationContext) Eval(p Predicate) TruthValue {
-	return c.assignments.Eval(p)
-}
-
-// Trail returns the reversible Trail synchronized with the solver's decision levels.
-func (c *PropagationContext) Trail() *Trail {
-	return c.assignments.Trail()
-}
-
-// DecisionLevel returns the current search decision level.
-func (c *PropagationContext) DecisionLevel() int {
-	return c.assignments.DecisionLevel()
-}
-
 func (c *PropagationContext) reset() {
 	c.hasConflict = false
 	c.conflict = c.conflict[:0]
@@ -274,6 +154,77 @@ func (c *PropagationContext) reset() {
 
 func (c *PropagationContext) conflictSlice() []Predicate {
 	return c.conflict
+}
+
+// domainView provides read-only domain and predicate queries embedded by both
+// InitContext and PropagationContext.
+type domainView struct {
+	assignments *Assignments
+}
+
+// LowerBound returns the current lower bound of x.
+func (v *domainView) LowerBound(x IntVar) int32 {
+	return v.assignments.VarLowerBound(x)
+}
+
+// UpperBound returns the current upper bound of x.
+func (v *domainView) UpperBound(x IntVar) int32 {
+	return v.assignments.VarUpperBound(x)
+}
+
+// InitLowerBound returns the initial lower bound of x.
+func (v *domainView) InitLowerBound(x IntVar) int32 {
+	return v.assignments.VarInitLowerBound(x)
+}
+
+// InitUpperBound returns the initial upper bound of x.
+func (v *domainView) InitUpperBound(x IntVar) int32 {
+	return v.assignments.VarInitUpperBound(x)
+}
+
+// Contains reports whether val is currently in the domain of x.
+func (v *domainView) Contains(x IntVar, val int32) bool {
+	return v.assignments.VarContains(x, val)
+}
+
+// IsAssigned reports whether x is fixed to a single value.
+func (v *domainView) IsAssigned(x IntVar) bool {
+	return v.assignments.VarIsAssigned(x)
+}
+
+// Value returns the assigned value of x (valid when IsAssigned(x)).
+func (v *domainView) Value(x IntVar) int32 {
+	return v.assignments.VarValue(x)
+}
+
+// IsTrue reports whether p is currently entailed.
+func (v *domainView) IsTrue(p Predicate) bool {
+	return v.assignments.IsTrue(p)
+}
+
+// IsFalse reports whether p is currently falsified.
+func (v *domainView) IsFalse(p Predicate) bool {
+	return v.assignments.IsFalse(p)
+}
+
+// IsUnknown reports whether p is neither entailed nor falsified.
+func (v *domainView) IsUnknown(p Predicate) bool {
+	return v.assignments.IsUnknown(p)
+}
+
+// Eval evaluates predicate p under the current domain state.
+func (v *domainView) Eval(p Predicate) TruthValue {
+	return v.assignments.Eval(p)
+}
+
+// Trail returns the reversible Trail synchronized with the solver's decision levels.
+func (v *domainView) Trail() *Trail {
+	return v.assignments.Trail()
+}
+
+// DecisionLevel returns the current search decision level.
+func (v *domainView) DecisionLevel() int {
+	return v.assignments.DecisionLevel()
 }
 
 // propQueue manages CP propagator watch lists and FIFO priority buckets with
@@ -398,16 +349,15 @@ func (q *propQueue) count() int {
 }
 
 func (q *propQueue) addWatch(id DomainID, events DomainEvent, propID int) {
-	if int(id) >= len(q.watches) {
-		needed := int(id) + 1 - len(q.watches)
-		q.watches = append(q.watches, make([][4][]int, needed)...)
+	for len(q.watches) <= int(id) {
+		q.watches = append(q.watches, [4][]int{})
 	}
 	w := &q.watches[id]
 	for bit := range 4 {
 		if events&(DomainEvent(1)<<bit) == 0 {
 			continue
 		}
-		if !containsInt(w[bit], propID) {
+		if !slices.Contains(w[bit], propID) {
 			w[bit] = append(w[bit], propID)
 		}
 	}
@@ -417,13 +367,4 @@ func (q *propQueue) enqueueAll(ids []int) {
 	for _, propID := range ids {
 		q.enqueue(propID)
 	}
-}
-
-func containsInt(s []int, target int) bool {
-	for _, v := range s {
-		if v == target {
-			return true
-		}
-	}
-	return false
 }

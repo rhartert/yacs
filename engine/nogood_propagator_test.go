@@ -282,7 +282,7 @@ func TestNogoodPropagatorReduceDBAndSimplifyAtRoot(t *testing.T) {
 		if i >= 5 {
 			// Give later nogoods higher activity so earlier ones are deleted first.
 			np.DecayActivities()
-			np.bumpNogood(np.nogoods[ngID])
+			np.bumpNogood(&np.nogoods[ngID])
 		}
 		a.BacktrackTo(0)
 		a.NewDecisionLevel()

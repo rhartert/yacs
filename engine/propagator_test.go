@@ -43,13 +43,13 @@ func TestInitContextNegativeScaleWatchFlip(t *testing.T) {
 	ubID := q.register(watchUBProp)
 	constID := q.register(constProp)
 
-	ctxLB := InitContext{assignments: a, queue: q, propID: lbID}
+	ctxLB := newInitContext(a, q, lbID)
 	ctxLB.WatchLowerBound(negX)
 
-	ctxUB := InitContext{assignments: a, queue: q, propID: ubID}
+	ctxUB := newInitContext(a, q, ubID)
 	ctxUB.WatchUpperBound(negX)
 
-	ctxConst := InitContext{assignments: a, queue: q, propID: constID}
+	ctxConst := newInitContext(a, q, constID)
 	ctxConst.WatchLowerBound(ConstVar(5))
 	ctxConst.WatchUpperBound(ConstVar(5))
 	ctxConst.WatchBounds(ConstVar(5))
@@ -94,7 +94,7 @@ func TestPropQueuePriorityOrderAndDedup(t *testing.T) {
 	pCustom := q.register(&stubPropagator{priority: 5})
 
 	for _, id := range []int{pGlobal, pFast, pCustom} {
-		ctx := InitContext{assignments: a, queue: q, propID: id}
+		ctx := newInitContext(a, q, id)
 		ctx.WatchBounds(x)
 		ctx.WatchBounds(x) // duplicate watch must not double-enqueue
 	}
@@ -176,7 +176,7 @@ func TestPropagationContextPostAndConflict(t *testing.T) {
 	// Verify query wrappers on both InitContext and PropagationContext.
 	q := newPropQueue()
 	id := q.register(&stubPropagator{priority: PriorityFast})
-	initCtx := InitContext{assignments: a, queue: q, propID: id}
+	initCtx := newInitContext(a, q, id)
 	initCtx.WatchRemoval(x)
 	initCtx.WatchAssign(x)
 	initCtx.WatchDomain(y.ID, EventBounds)

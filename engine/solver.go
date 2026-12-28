@@ -5,12 +5,6 @@ import (
 	"time"
 )
 
-const (
-	progressIntervalConflicts uint64 = 1000
-	timeoutCheckDecisionMask  uint64 = 255
-	conflictLevelEMADecay            = 0.95
-)
-
 // Solution is an immutable snapshot of assigned domain values returned by
 // Solver once a feasible or optimal assignment is found.
 type Solution struct {
@@ -76,11 +70,6 @@ type Solver struct {
 	btSeen       ResetSet
 }
 
-type savedAssignment struct {
-	id  DomainID
-	val int32
-}
-
 // NewSolver creates a new LCG Solver configured with opts (or DefaultOptions
 // if omitted). Zero-valued numeric budget/decay fields in opts fall back to
 // DefaultOptions.
@@ -135,16 +124,15 @@ func (s *Solver) NumVars() int {
 	return s.assignments.NumDomains()
 }
 
-// AddPropagator initializes p, registers its domain watches, and runs root
-// propagation if the solver is at decision level 0. A root conflict marks the
-// solver unsatisfiable without returning a modeling error.
+// AddPropagator backtracks to root (if needed), initializes p, registers its
+// domain watches, and runs root propagation. A root conflict marks the solver
+// unsatisfiable without returning a modeling error.
 func (s *Solver) AddPropagator(p Propagator) error {
-	propID := s.queue.register(p)
-	initCtx := InitContext{
-		assignments: s.assignments,
-		queue:       s.queue,
-		propID:      propID,
+	if s.assignments.DecisionLevel() > 0 {
+		s.backtrackTo(0)
 	}
+	propID := s.queue.register(p)
+	initCtx := newInitContext(s.assignments, s.queue, propID)
 	if err := p.Init(&initCtx); err != nil {
 		return err
 	}
@@ -152,29 +140,29 @@ func (s *Solver) AddPropagator(p Propagator) error {
 		return nil
 	}
 	s.queue.enqueue(propID)
-	if s.assignments.DecisionLevel() == 0 {
-		if _, ok := s.propagate(); !ok {
-			s.unsat = true
-		}
+	if _, ok := s.propagate(); !ok {
+		s.unsat = true
 	}
 	return nil
 }
 
-// AddNogood adds a permanent nogood (preds[0] ∧ ... ∧ preds[k-1] → ⊥).
-// Returns false if adding the nogood detects root unsatisfiability.
+// AddNogood backtracks to root (if needed) and adds a permanent nogood
+// (preds[0] ∧ ... ∧ preds[k-1] → ⊥). Returns false if adding the nogood
+// detects root unsatisfiability.
 func (s *Solver) AddNogood(preds ...Predicate) bool {
 	if s.unsat {
 		return false
+	}
+	if s.assignments.DecisionLevel() > 0 {
+		s.backtrackTo(0)
 	}
 	if !s.nogoods.AddPermanent(s.assignments, preds) {
 		s.unsat = true
 		return false
 	}
-	if s.assignments.DecisionLevel() == 0 {
-		if _, ok := s.propagate(); !ok {
-			s.unsat = true
-			return false
-		}
+	if _, ok := s.propagate(); !ok {
+		s.unsat = true
+		return false
 	}
 	return true
 }
@@ -402,27 +390,28 @@ func (s *Solver) optimize(obj IntVar, maximize bool, onSolution func(Solution)) 
 			}
 
 			s.backtrackTo(0)
-			if maximize {
-				if val >= MaxVal || val == math.MaxInt32 {
-					s.emitEvent(EventFinish, Satisfiable)
-					return Satisfiable
-				}
-				if !s.PostRoot(obj.GE(val + 1)) {
-					s.emitEvent(EventFinish, Satisfiable)
-					return Satisfiable
-				}
-			} else {
-				if val <= MinVal || val == math.MinInt32 {
-					s.emitEvent(EventFinish, Satisfiable)
-					return Satisfiable
-				}
-				if !s.PostRoot(obj.LE(val - 1)) {
-					s.emitEvent(EventFinish, Satisfiable)
-					return Satisfiable
-				}
+			if !s.tightenObjective(obj, val, maximize) {
+				s.emitEvent(EventFinish, Satisfiable)
+				return Satisfiable
 			}
 		}
 	}
+}
+
+// tightenObjective posts the strict improving bound for the next branch-and-bound
+// iteration, returning false if val is already at the int32 extremum or the new
+// bound triggers root unsatisfiability.
+func (s *Solver) tightenObjective(obj IntVar, val int32, maximize bool) bool {
+	if maximize {
+		if val == math.MaxInt32 {
+			return false
+		}
+		return s.PostRoot(obj.GE(val + 1))
+	}
+	if val == math.MinInt32 {
+		return false
+	}
+	return s.PostRoot(obj.LE(val - 1))
 }
 
 // search executes the core CDCL search loop, optionally under assumptions and
@@ -432,28 +421,12 @@ func (s *Solver) search(assumptions []Predicate, obj *IntVar) (Status, []Predica
 		return Unsatisfiable, nil
 	}
 
-	var assumpSet map[Predicate]bool
-	var assumpAtLevel []int
-	activeAssumpLevels := 0
-	nextAssumpIdx := 0
-	if len(assumptions) > 0 {
-		assumpSet = make(map[Predicate]bool, len(assumptions))
-		for _, a := range assumptions {
-			assumpSet[a] = true
-		}
-		assumpAtLevel = make([]int, 0, len(assumptions))
-	}
+	assumps := newAssumptionState(assumptions)
 
 	for {
 		conflict, ok := s.propagate()
 		if !ok {
-			done, status, core := s.handleConflict(
-				conflict,
-				assumpSet,
-				&activeAssumpLevels,
-				&nextAssumpIdx,
-				&assumpAtLevel,
-			)
+			done, status, core := s.handleConflict(conflict, &assumps)
 			if done {
 				return status, core
 			}
@@ -467,19 +440,18 @@ func (s *Solver) search(assumptions []Predicate, obj *IntVar) (Status, []Predica
 		}
 
 		// Enforce remaining assumptions before free search decisions.
-		if nextAssumpIdx < len(assumptions) {
-			assump := assumptions[nextAssumpIdx]
+		if assumps.hasRemaining() {
+			assump := assumps.peek()
 			if s.assignments.IsFalse(assump) {
-				core := s.extractDirectAssumptionCore(assump, assumpSet)
+				core := s.extractDirectAssumptionCore(assump, assumps.set)
 				return Unsatisfiable, core
 			}
-			nextAssumpIdx++
+			idx := assumps.consume()
 			if s.assignments.IsTrue(assump) {
 				continue
 			}
 			s.assignments.NewDecisionLevel()
-			activeAssumpLevels = s.assignments.DecisionLevel()
-			assumpAtLevel = append(assumpAtLevel[:activeAssumpLevels-1], nextAssumpIdx-1)
+			assumps.recordLevel(s.assignments.DecisionLevel(), idx)
 			s.assignments.PostDecision(assump)
 			continue
 		}
@@ -505,13 +477,7 @@ func (s *Solver) search(assumptions []Predicate, obj *IntVar) (Status, []Predica
 		s.stats.Decisions++
 		s.assignments.NewDecisionLevel()
 		if postOK, postConf := s.assignments.PostDecision(dec); !postOK {
-			done, status, core := s.handleConflict(
-				postConf,
-				assumpSet,
-				&activeAssumpLevels,
-				&nextAssumpIdx,
-				&assumpAtLevel,
-			)
+			done, status, core := s.handleConflict(postConf, &assumps)
 			if done {
 				return status, core
 			}
@@ -558,10 +524,7 @@ func (s *Solver) recordPropagations(trailBefore int) {
 // derived nogood, decays activities, and checks limits, ReduceDB, and restarts.
 func (s *Solver) handleConflict(
 	conflict []Predicate,
-	assumpSet map[Predicate]bool,
-	activeAssumpLevels *int,
-	nextAssumpIdx *int,
-	assumpAtLevel *[]int,
+	assumps *assumptionState,
 ) (done bool, status Status, core []Predicate) {
 	for {
 		s.stats.Conflicts++
@@ -572,8 +535,8 @@ func (s *Solver) handleConflict(
 			s.unsat = true
 			return true, Unsatisfiable, nil
 		}
-		if curDL <= *activeAssumpLevels {
-			core = s.resolver.AnalyzeAssumptionsConflict(s.assignments, s.nogoods, conflict, assumpSet)
+		if curDL <= assumps.activeLevels {
+			core = s.resolver.AnalyzeAssumptionsConflict(s.assignments, s.nogoods, conflict, assumps.set)
 			return true, Unsatisfiable, core
 		}
 
@@ -590,15 +553,7 @@ func (s *Solver) handleConflict(
 		}
 
 		s.backtrackTo(btLevel)
-		if btLevel < *activeAssumpLevels {
-			*activeAssumpLevels = btLevel
-			*assumpAtLevel = (*assumpAtLevel)[:btLevel]
-			if btLevel == 0 {
-				*nextAssumpIdx = 0
-			} else {
-				*nextAssumpIdx = (*assumpAtLevel)[btLevel-1] + 1
-			}
-		}
+		assumps.onBacktrack(btLevel)
 
 		s.stats.LearnedNogoods++
 		_, addOK := s.nogoods.AddLearned(s.assignments, learned, lbd)
@@ -623,30 +578,38 @@ func (s *Solver) handleConflict(
 			return true, Unknown, nil
 		}
 
-		if s.stats.Conflicts >= s.nextReduce {
-			s.nogoods.ReduceDB(s.assignments)
-			s.reduceInterval += s.opts.ConflictBeforeReduceInc
-			s.nextReduce = s.stats.Conflicts + s.reduceInterval
-			s.emitEvent(EventReduceDB, Unknown)
-		}
-
-		if s.stats.Conflicts >= s.nextRestart && s.assignments.DecisionLevel() > *activeAssumpLevels {
-			s.backtrackTo(*activeAssumpLevels)
-			s.stats.Restarts++
-			s.restartInterval += s.opts.RestartConflictsInc
-			s.nextRestart = s.stats.Conflicts + s.restartInterval
-			if s.onRestart != nil {
-				s.onRestart()
-			}
-			if s.assignments.DecisionLevel() == 0 {
-				s.nogoods.SimplifyAtRoot(s.assignments)
-				s.lastRootTrail = s.assignments.TrailLen()
-			}
-			s.emitEvent(EventRestart, Unknown)
-		}
-
+		s.maybeReduceDB()
+		s.maybeRestart(assumps.activeLevels)
 		return false, Unknown, nil
 	}
+}
+
+func (s *Solver) maybeReduceDB() {
+	if s.stats.Conflicts < s.nextReduce {
+		return
+	}
+	s.nogoods.ReduceDB(s.assignments)
+	s.reduceInterval += s.opts.ConflictBeforeReduceInc
+	s.nextReduce = s.stats.Conflicts + s.reduceInterval
+	s.emitEvent(EventReduceDB, Unknown)
+}
+
+func (s *Solver) maybeRestart(assumpLevels int) {
+	if s.stats.Conflicts < s.nextRestart || s.assignments.DecisionLevel() <= assumpLevels {
+		return
+	}
+	s.backtrackTo(assumpLevels)
+	s.stats.Restarts++
+	s.restartInterval += s.opts.RestartConflictsInc
+	s.nextRestart = s.stats.Conflicts + s.restartInterval
+	if s.onRestart != nil {
+		s.onRestart()
+	}
+	if s.assignments.DecisionLevel() == 0 {
+		s.nogoods.SimplifyAtRoot(s.assignments)
+		s.lastRootTrail = s.assignments.TrailLen()
+	}
+	s.emitEvent(EventRestart, Unknown)
 }
 
 func (s *Solver) extractDirectAssumptionCore(assump Predicate, assumpSet map[Predicate]bool) []Predicate {
@@ -682,6 +645,9 @@ func (s *Solver) nextDecision() (Predicate, bool) {
 	return NoPredicate, false
 }
 
+// backtrackTo clears the propagation queue, snapshots currently assigned
+// variables touched above level so BacktrackHook can save their values and
+// re-insert them into the brancher heap, and unwinds Assignments to level.
 func (s *Solver) backtrackTo(level int) {
 	curDL := s.assignments.DecisionLevel()
 	if level >= curDL {
@@ -783,6 +749,72 @@ func (s *Solver) emitEvent(kind EventKind, status Status) {
 		MeanCoreLBD:      s.nogoods.MeanCoreLBD(),
 		AvgConflictLevel: s.stats.AvgConflictLevel.Val(),
 	})
+}
+
+const (
+	progressIntervalConflicts uint64 = 1000
+	timeoutCheckDecisionMask  uint64 = 255
+	conflictLevelEMADecay            = 0.95
+)
+
+type savedAssignment struct {
+	id  DomainID
+	val int32
+}
+
+type assumptionState struct {
+	list         []Predicate
+	set          map[Predicate]bool
+	atLevel      []int
+	activeLevels int
+	nextIdx      int
+}
+
+func newAssumptionState(assumptions []Predicate) assumptionState {
+	if len(assumptions) == 0 {
+		return assumptionState{}
+	}
+	set := make(map[Predicate]bool, len(assumptions))
+	for _, p := range assumptions {
+		set[p] = true
+	}
+	return assumptionState{
+		list:    assumptions,
+		set:     set,
+		atLevel: make([]int, 0, len(assumptions)),
+	}
+}
+
+func (a *assumptionState) hasRemaining() bool {
+	return a.nextIdx < len(a.list)
+}
+
+func (a *assumptionState) peek() Predicate {
+	return a.list[a.nextIdx]
+}
+
+func (a *assumptionState) consume() int {
+	idx := a.nextIdx
+	a.nextIdx++
+	return idx
+}
+
+func (a *assumptionState) recordLevel(dl, assumpIdx int) {
+	a.activeLevels = dl
+	a.atLevel = append(a.atLevel[:dl-1], assumpIdx)
+}
+
+func (a *assumptionState) onBacktrack(btLevel int) {
+	if btLevel >= a.activeLevels {
+		return
+	}
+	a.activeLevels = btLevel
+	a.atLevel = a.atLevel[:btLevel]
+	if btLevel == 0 {
+		a.nextIdx = 0
+		return
+	}
+	a.nextIdx = a.atLevel[btLevel-1] + 1
 }
 
 func resolveOptions(opts ...Options) Options {

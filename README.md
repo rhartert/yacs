@@ -14,7 +14,7 @@ YACS reasons directly over integer domains using atomic predicates—no SAT vari
   - `LinearLE` (with optional guard for half-reification) and slack-lifted explanations
   - `ReifiedLE`, `ReifiedEQ`, `BoolAnd`, `BoolOr`
   - `NotEqual` and `AllDifferent` (cascading forward checking + $O(n \log n)$ Lopez-Ortiz Hall-interval bounds consistency with lifted explanations)
-  - `TimeTableGHS` (Gay-Hartert-Schaus sweep-line mandatory-part cumulative propagator with pointwise lifted explanations)
+  - `TimeTableGHS` (Gay-Hartert-Schaus sweep-line mandatory-part cumulative propagator with O(1) lifted interval explanations)
 
 ## Repository Layout
 

@@ -37,7 +37,7 @@ go test -fuzz=Fuzz -fuzztime=5s .
 
 - **Single CP primitive (`Predicate`)**: Every trail entry, watch key, conflict literal, learned nogood element, and decision is an atomic constraint `[x >= v]`, `[x <= v]`, `[x == v]`, or `[x != v]` packed into an 8-byte `uint64`. Booleans are `[0, 1]` integer domains.
 - **No SAT view, no linking clauses**: `Assignments` keeps hot `(lb, ub)` slices plus monotonic per-variable update stacks and hole maps so `UpdateInfo(p)` resolves implicitly-entailed (lifted) predicates via binary search.
-- **Eager flat reason arena**: `ReasonStore` appends eager explanation slices into a flat `[]Predicate` arena truncated in O(1) on backtrack, with zero-copy tagged `NogoodRef` references for standard unit nogood propagations.
+- **Eager flat reason arena**: `ReasonStore` appends eager explanation slices into a flat `[]Predicate` arena truncated in O(1) on backtrack, with zero-copy tagged `NogoodReason` (`ReasonRef`) references for standard unit nogood propagations.
 - **Hole skipping**: Never advance `lb`/`ub` past an interior hole without pushing a trail entry whose reason includes the bound predicate and every skipped hole `[x != h]`.
 - **Affine views**: `IntVar` is a zero-allocation `{ID, Scale, Offset}` view. Use `floorDiv64`/`ceilDiv64` for `Scale` translations and flip `LowerBound` ↔ `UpperBound` watches when `Scale < 0`.
 - **Extended Nogood Propagation & CPIP**: `NogoodPropagator` runs at priority `0`, maintains a generalized 2-distinct-variable watcher invariant (or two Unknown watches on wide interior ranges), and propagates single-variable nogoods with integer semantics. CPIP stops conflict analysis early only when the single-variable predicate set will actually propagate at `backtrackLevel`.

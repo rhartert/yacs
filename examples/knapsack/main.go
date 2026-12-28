@@ -52,7 +52,7 @@ func main() {
 	elapsed := time.Since(start)
 	stats := solver.Statistics()
 
-	if status == yacs.Unsatisfiable {
+	if status == yacs.Unsatisfiable || stats.Solutions == 0 {
 		fmt.Printf("status=%s conflicts=%d decisions=%d elapsed=%s\n",
 			status, stats.Conflicts, stats.Decisions, elapsed)
 		return
@@ -244,34 +244,26 @@ func fracDigits(s string) int {
 
 func parseScaledInt32(s string, decimals int) (int32, error) {
 	intPart, fracPart, hasDot := strings.Cut(s, ".")
-	if !hasDot {
-		v, err := strconv.ParseInt(intPart, 10, 64)
-		if err != nil {
-			return 0, err
-		}
-		scaled := v * pow10(decimals)
-		if scaled < 0 || scaled > math.MaxInt32-1 {
-			return 0, fmt.Errorf("scaled value %d out of int32 range", scaled)
-		}
-		return int32(scaled), nil
-	}
-
-	fracPart = strings.TrimRight(fracPart, "0")
-	if len(fracPart) > decimals {
-		return 0, fmt.Errorf("precision exceeds %d decimals", decimals)
-	}
-	padded := fracPart + strings.Repeat("0", decimals-len(fracPart))
 	whole, err := strconv.ParseInt(intPart, 10, 64)
 	if err != nil {
 		return 0, err
 	}
+
 	var frac int64
-	if len(padded) > 0 {
-		frac, err = strconv.ParseInt(padded, 10, 64)
-		if err != nil {
-			return 0, err
+	if hasDot {
+		fracPart = strings.TrimRight(fracPart, "0")
+		if len(fracPart) > decimals {
+			return 0, fmt.Errorf("precision exceeds %d decimals", decimals)
+		}
+		if len(fracPart) > 0 {
+			padded := fracPart + strings.Repeat("0", decimals-len(fracPart))
+			frac, err = strconv.ParseInt(padded, 10, 64)
+			if err != nil {
+				return 0, err
+			}
 		}
 	}
+
 	scaled := whole*pow10(decimals) + frac
 	if scaled < 0 || scaled > math.MaxInt32-1 {
 		return 0, fmt.Errorf("scaled value %d out of int32 range", scaled)

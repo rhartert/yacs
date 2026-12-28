@@ -612,6 +612,10 @@ func TestAssignmentsRandomizedInvariants(t *testing.T) {
 				}
 				for _, p := range []Predicate{PredLowerBound(x, v), PredUpperBound(x, v), PredEqual(x, v), PredNotEqual(x, v)} {
 					ev := a.Eval(p)
+					if a.IsTrue(p) != (ev == TruthTrue) || a.IsFalse(p) != (ev == TruthFalse) || a.IsUnknown(p) != (ev == TruthUnknown) {
+						t.Fatalf("step %d: IsTrue/IsFalse/IsUnknown(%v) = (%v,%v,%v), want Eval=%v",
+							step, p, a.IsTrue(p), a.IsFalse(p), a.IsUnknown(p), ev)
+					}
 					if a.Eval(p.Not()) != ev.Not() {
 						t.Fatalf("step %d: Eval(%v)=%v != Eval(%v).Not()", step, p, ev, p.Not())
 					}
@@ -660,6 +664,14 @@ func TestAssignmentsRandomizedInvariants(t *testing.T) {
 						step, pos, e.Pred, rp, ok, rPos, pos)
 				}
 			}
+		}
+	}
+
+	for _, sp := range []Predicate{TruePredicate, FalsePredicate, NoPredicate, NewPredicate(NoDomain, PredLE, 7)} {
+		ev := a.Eval(sp)
+		if a.IsTrue(sp) != (ev == TruthTrue) || a.IsFalse(sp) != (ev == TruthFalse) || a.IsUnknown(sp) != (ev == TruthUnknown) {
+			t.Fatalf("sentinel %v: IsTrue/IsFalse/IsUnknown=(%v,%v,%v), want Eval=%v",
+				sp, a.IsTrue(sp), a.IsFalse(sp), a.IsUnknown(sp), ev)
 		}
 	}
 }

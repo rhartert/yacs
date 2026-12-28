@@ -241,9 +241,10 @@ func TestAssumptionsSolveAllAndTelemetry(t *testing.T) {
 		if st != yacs.Satisfiable || len(core) != 0 {
 			t.Fatalf("SAT assumptions = (%s, %v), want (satisfiable, empty)", st, core)
 		}
-		if s.Value(x) != 1 || !s.BoolValue(b) || s.Value(z) != 4 {
-			t.Fatalf("solution violates SAT assumptions: x=%d y=%d z=%d b=%v",
-				s.Value(x), s.Value(y), s.Value(z), s.BoolValue(b))
+		vx, vy, vz, vb := s.Value(x), s.Value(y), s.Value(z), s.BoolValue(b)
+		if vx != 1 || !vb || vz != 4 || vy < 0 || vy > 4 || vy == vx || vy == vz || vx+vy > 3 {
+			t.Fatalf("solution violates assumptions or model constraints: x=%d y=%d z=%d b=%v",
+				vx, vy, vz, vb)
 		}
 
 		// Unsatisfiable assumptions (x >= 2 and y >= 2 violates x + y <= 3), with unrelated z == 4.
@@ -284,17 +285,21 @@ func TestAssumptionsSolveAllAndTelemetry(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Project onto (x, y): 3*2 = 6 distinct pairs regardless of z.
-		var pairs [][2]int32
+		seen := make(map[[2]int32]bool, 6)
 		st := s.SolveAll([]yacs.IntVar{x, y}, func(sol yacs.Solution) bool {
 			vx, vy := sol.Value(x), sol.Value(y)
-			if vx == vy {
-				t.Fatalf("invalid solution x=%d == y=%d", vx, vy)
+			if vx < 0 || vx > 2 || vy < 0 || vy > 2 || vx == vy {
+				t.Fatalf("invalid solution x=%d y=%d", vx, vy)
 			}
-			pairs = append(pairs, [2]int32{vx, vy})
+			pair := [2]int32{vx, vy}
+			if seen[pair] {
+				t.Fatalf("duplicate projected solution (%d, %d)", vx, vy)
+			}
+			seen[pair] = true
 			return true
 		})
-		if st != yacs.Satisfiable || len(pairs) != 6 {
-			t.Fatalf("SolveAll projected = (%s, %d pairs), want (satisfiable, 6)", st, len(pairs))
+		if st != yacs.Satisfiable || len(seen) != 6 {
+			t.Fatalf("SolveAll projected = (%s, %d distinct pairs), want (satisfiable, 6)", st, len(seen))
 		}
 
 		// Early stop after 2 solutions.

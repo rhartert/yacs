@@ -1,7 +1,8 @@
 package engine
 
 // ResetSet is a dense integer set over [0, capacity) supporting O(1) Contains,
-// Add, and Clear via generation stamping. Its zero value is ready to use.
+// Add, and Clear via generation stamping. Its zero value is ready to use; once
+// any element slot exists (len(stamps) > 0), gen is strictly non-zero.
 type ResetSet struct {
 	stamps []uint16
 	gen    uint16
@@ -27,8 +28,6 @@ func (rs *ResetSet) Add(v int) {
 	}
 	if v >= len(rs.stamps) {
 		rs.EnsureCapacity(v + 1)
-	} else if rs.gen == 0 {
-		rs.gen = 1
 	}
 	rs.stamps[v] = rs.gen
 }
@@ -71,7 +70,8 @@ func (rs *ResetSet) EnsureCapacity(n int) {
 	rs.stamps = next
 }
 
-// EMA tracks an exponential moving average with smoothing factor decay in [0, 1].
+// EMA tracks an exponential moving average updated as
+// value = decay*prev + (1-decay)*x for smoothing factor decay in [0, 1].
 type EMA struct {
 	decay float64
 	value float64

@@ -25,6 +25,11 @@ type Options struct {
 	// each reduction. If 0, DefaultOptions.ConflictBeforeReduceInc is used.
 	ConflictBeforeReduceInc uint64
 
+	// DisableRestarts turns off periodic conflict-budget restarts so search
+	// follows the brancher's decision order with 1UIP/CPIP clause learning and
+	// backjumping (suitable for static/fixed search such as MiniZinc FD).
+	DisableRestarts bool
+
 	// InitialRestartConflicts is the conflict budget before the first restart.
 	// If 0, DefaultOptions.InitialRestartConflicts is used.
 	InitialRestartConflicts uint64

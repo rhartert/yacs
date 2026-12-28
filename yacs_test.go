@@ -130,6 +130,86 @@ func TestRCPSP(t *testing.T) {
 	}
 }
 
+func TestFixedSearchNQueensAndRCPSP(t *testing.T) {
+	t.Run("nqueens_lexicographic_order", func(t *testing.T) {
+		const n = 6
+		opts := yacs.DefaultOptions
+		opts.DisableRestarts = true
+		opts.InitialRestartConflicts = 2
+		opts.RestartConflictsInc = 2
+		s := yacs.NewSolver(opts)
+
+		queens := make([]yacs.IntVar, n)
+		diagUp := make([]yacs.IntVar, n)
+		diagDown := make([]yacs.IntVar, n)
+		for i := range n {
+			queens[i] = s.NewIntVar(0, n-1)
+			diagUp[i] = queens[i].OffsetBy(int32(i))
+			diagDown[i] = queens[i].OffsetBy(-int32(i))
+		}
+		if err := s.AddAllDiff(queens); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddAllDiff(diagUp); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddAllDiff(diagDown); err != nil {
+			t.Fatal(err)
+		}
+		s.SetBrancher(yacs.NewLexicographicBrancher(queens))
+
+		var sols [][]int32
+		st := s.SolveAll(queens, func(sol yacs.Solution) bool {
+			verifyNQueens(t, sol, queens)
+			row := make([]int32, n)
+			for i, q := range queens {
+				row[i] = sol.Value(q)
+			}
+			sols = append(sols, row)
+			return true
+		})
+		if st != yacs.Satisfiable {
+			t.Fatalf("n=6 fixed-search status = %s, want satisfiable", st)
+		}
+		if s.Statistics().Restarts != 0 {
+			t.Fatalf("Restarts = %d, want 0", s.Statistics().Restarts)
+		}
+		if len(sols) != 4 {
+			t.Fatalf("got %d solutions, want 4", len(sols))
+		}
+		for i := 1; i < len(sols); i++ {
+			if slices.Compare(sols[i-1], sols[i]) >= 0 {
+				t.Fatalf("solutions out of lexicographic order at %d: %v >= %v", i, sols[i-1], sols[i])
+			}
+		}
+	})
+
+	for i := 1; i <= 5; i++ {
+		name := fmt.Sprintf("j301_%d.json", i)
+		t.Run("rcpsp_"+name, func(t *testing.T) {
+			inst := loadRCPSP(t, filepath.Join("examples", "rcpsp", "data", "j30", name))
+			baseSt, baseSol, baseStarts, baseMS, _ := solveRCPSPWithOptions(t, inst, true, false, 5*time.Second, "alternating")
+			if baseSt != yacs.Satisfiable {
+				t.Fatalf("%s default: status = %s, want satisfiable", name, baseSt)
+			}
+			verifyRCPSPSchedule(t, inst, baseSol, baseStarts, baseMS, true)
+			wantMS := baseSol.Value(baseMS)
+
+			st, sol, starts, ms, stats := solveRCPSPWithOptions(t, inst, true, true, 5*time.Second, "smallest-min")
+			if st != yacs.Satisfiable {
+				t.Fatalf("%s smallest-min (no-restart): status = %s, want satisfiable", name, st)
+			}
+			if stats.Restarts != 0 {
+				t.Fatalf("%s smallest-min (no-restart): Restarts = %d, want 0", name, stats.Restarts)
+			}
+			verifyRCPSPSchedule(t, inst, sol, starts, ms, true)
+			if gotMS := sol.Value(ms); gotMS != wantMS {
+				t.Fatalf("%s smallest-min (no-restart): makespan = %d, want %d", name, gotMS, wantMS)
+			}
+		})
+	}
+}
+
 func TestDifferential1UIPvsCPIP(t *testing.T) {
 	t.Run("nqueens", func(t *testing.T) {
 		for _, n := range []int{3, 4, 5, 6, 7, 8} {
@@ -700,8 +780,22 @@ func solveRCPSP(
 	timeout time.Duration,
 ) (yacs.Status, yacs.Solution, []yacs.IntVar, yacs.IntVar) {
 	t.Helper()
+	st, sol, starts, ms, _ := solveRCPSPWithOptions(t, inst, useCPIP, false, timeout, "alternating")
+	return st, sol, starts, ms
+}
+
+func solveRCPSPWithOptions(
+	t *testing.T,
+	inst *parsers.Instance,
+	useCPIP bool,
+	disableRestarts bool,
+	timeout time.Duration,
+	brancherMode string,
+) (yacs.Status, yacs.Solution, []yacs.IntVar, yacs.IntVar, yacs.Statistics) {
+	t.Helper()
 	opts := yacs.DefaultOptions
 	opts.UseCPIP = useCPIP
+	opts.DisableRestarts = disableRestarts
 	opts.Timeout = timeout
 
 	s := yacs.NewSolver(opts)
@@ -743,13 +837,20 @@ func solveRCPSP(
 		}
 	}
 
-	s.SetBrancher(yacs.NewAlternatingBrancher(
-		yacs.NewSmallestMinBrancher(starts),
-		yacs.NewVSIDSBrancher(opts.VariableDecay, opts.PhaseSaving),
-	))
+	switch brancherMode {
+	case "smallest-min":
+		s.SetBrancher(yacs.NewSmallestMinBrancher(starts))
+	case "alternating":
+		s.SetBrancher(yacs.NewAlternatingBrancher(
+			yacs.NewSmallestMinBrancher(starts),
+			yacs.NewVSIDSBrancher(opts.VariableDecay, opts.PhaseSaving),
+		))
+	default:
+		t.Fatalf("unknown brancher mode %q", brancherMode)
+	}
 
 	status := s.Minimize(makespan, nil)
-	return status, s.Solution(), starts, makespan
+	return status, s.Solution(), starts, makespan, s.Statistics()
 }
 
 func verifyRCPSPSchedule(

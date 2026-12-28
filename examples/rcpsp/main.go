@@ -15,8 +15,9 @@ import (
 
 func main() {
 	useCPIP := flag.Bool("cpip", true, "enable CPIP conflict analysis")
+	restarts := flag.Bool("restarts", true, "enable periodic conflict restarts (set false for static/fixed search with learned clauses)")
 	timeout := flag.Duration("timeout", 0, "optional solve timeout (e.g. 10s)")
-	brancherMode := flag.String("brancher", "alternating", "search heuristic: smallest-min, vsids, or alternating")
+	brancherMode := flag.String("brancher", "alternating", "search heuristic: smallest-min, first-fail, lexicographic, vsids, or alternating")
 	flag.Parse()
 
 	if flag.NArg() != 1 {
@@ -30,7 +31,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	solver, starts, makespan, err := buildModel(inst, *useCPIP, *timeout, *brancherMode)
+	solver, starts, makespan, err := buildModel(inst, *useCPIP, *restarts, *timeout, *brancherMode)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "rcpsp: model error: %v\n", err)
 		os.Exit(1)
@@ -73,11 +74,13 @@ func loadInstance(path string) (*parsers.Instance, error) {
 func buildModel(
 	inst *parsers.Instance,
 	useCPIP bool,
+	restarts bool,
 	timeout time.Duration,
 	brancherMode string,
 ) (*yacs.Solver, []yacs.IntVar, yacs.IntVar, error) {
 	opts := yacs.DefaultOptions
 	opts.UseCPIP = useCPIP
+	opts.DisableRestarts = !restarts
 	if timeout > 0 {
 		opts.Timeout = timeout
 	}
@@ -131,6 +134,10 @@ func buildModel(
 	switch brancherMode {
 	case "smallest-min":
 		s.SetBrancher(yacs.NewSmallestMinBrancher(starts))
+	case "first-fail":
+		s.SetBrancher(yacs.NewFirstFailBrancher(starts))
+	case "lexicographic":
+		s.SetBrancher(yacs.NewLexicographicBrancher(starts))
 	case "vsids":
 		s.SetBrancher(yacs.NewVSIDSBrancher(opts.VariableDecay, opts.PhaseSaving))
 	case "alternating":

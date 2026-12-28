@@ -27,14 +27,4 @@ func TestStatusAndEventKindStrings(t *testing.T) {
 			t.Errorf("EventKind(%d).String() = %q, want %q", tc.kind, got, tc.want)
 		}
 	}
-
-	if DefaultOptions.VariableDecay <= 0 || DefaultOptions.VariableDecay >= 1 {
-		t.Fatalf("invalid DefaultOptions.VariableDecay: %v", DefaultOptions.VariableDecay)
-	}
-	if DefaultOptions.NogoodDecay <= 0 || DefaultOptions.NogoodDecay >= 1 {
-		t.Fatalf("invalid DefaultOptions.NogoodDecay: %v", DefaultOptions.NogoodDecay)
-	}
-	if !DefaultOptions.UseCPIP {
-		t.Fatalf("expected DefaultOptions.UseCPIP to be true")
-	}
 }

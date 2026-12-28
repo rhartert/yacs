@@ -6,8 +6,8 @@ import (
 )
 
 // NogoodPropagator is the priority-0 CP-native nogood propagator implementing
-// Pumpkin-style Extended Nogood Propagation with generalized two-variable
-// watching and cores/locals database management.
+// Extended Nogood Propagation with generalized two-variable watching and
+// cores/locals database management.
 //
 // Each nogood is a conjunction p_0 ∧ p_1 ∧ ... ∧ p_{k-1} → ⊥: it is satisfied
 // whenever any p_i is false, and conflicts when all p_i are true. Watch lists

@@ -88,6 +88,7 @@ func (v IntVar) EQ(val int32) Predicate {
 		return FalsePredicate
 	}
 	q := diff / scale
+	// Leave ±1 headroom inside int32 so Predicate.Not() never overflows.
 	if q < math.MinInt32+1 || q > math.MaxInt32-1 {
 		return FalsePredicate
 	}
@@ -124,18 +125,18 @@ func (b BoolVar) IntVar() IntVar {
 	return NewIntVar(b.ID)
 }
 
-// floorDiv64 returns floor(a / b) as int32 for b > 0, handling negative a
-// accurately rather than truncating toward zero.
+// floorDiv64 is the int32 wrapper over floorDivInt64 for integer division with b > 0.
 func floorDiv64(a, b int64) int32 {
 	return int32(floorDivInt64(a, b))
 }
 
-// ceilDiv64 returns ceil(a / b) as int32 for b > 0, handling negative a
-// accurately rather than truncating toward zero.
+// ceilDiv64 is the int32 wrapper over ceilDivInt64 for integer division with b > 0.
 func ceilDiv64(a, b int64) int32 {
 	return int32(ceilDivInt64(a, b))
 }
 
+// floorDivInt64 returns floor(a / b) for b > 0, rounding negative quotients
+// toward -infinity rather than truncating toward zero.
 func floorDivInt64(a, b int64) int64 {
 	q := a / b
 	if a%b < 0 {
@@ -144,6 +145,8 @@ func floorDivInt64(a, b int64) int64 {
 	return q
 }
 
+// ceilDivInt64 returns ceil(a / b) for b > 0, rounding positive remainders
+// toward +infinity rather than truncating toward zero.
 func ceilDivInt64(a, b int64) int64 {
 	q := a / b
 	if a%b > 0 {
@@ -159,6 +162,8 @@ func constBoolPredicate(cond bool) Predicate {
 	return FalsePredicate
 }
 
+// clampedGE/clampedLE clamp bounds to [MinInt32+1, MaxInt32-1] so Predicate.Not()
+// (which adds or subtracts 1) never overflows int32.
 func clampedGE(id DomainID, bound int64) Predicate {
 	if bound > math.MaxInt32-1 {
 		return FalsePredicate

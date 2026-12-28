@@ -45,15 +45,14 @@ type TrailEntry struct {
 //     decreasing values; both are ordered by non-decreasing decision level and
 //     strictly increasing trailPos for O(log n) UpdateInfo binary search.
 type Assignments struct {
-	bounds      []boundPair
-	initBounds  []boundPair
-	lbUpdates   [][]boundUpdate
-	ubUpdates   [][]boundUpdate
-	holeUpdates [][]holeUpdate
-	holes       []map[int32]updateStamp
+	bounds     []boundPair
+	initBounds []boundPair
+	lbUpdates  [][]boundUpdate
+	ubUpdates  [][]boundUpdate
+	holes      []map[int32]updateStamp
 
 	trail         []TrailEntry
-	trailLevels   []int
+	trailLevels   []int // trailLevels[k] is len(trail) at end of level k (start of level k+1)
 	decisionLevel int
 
 	revTrail *Trail
@@ -61,8 +60,8 @@ type Assignments struct {
 	tracker  *PredicateTracker
 	observer DomainObserver
 
-	conflictBuf   []Predicate
-	skipReasonBuf []Predicate
+	conflictBuf []Predicate
+	reasonBuf   []Predicate
 }
 
 type boundPair struct {
@@ -71,12 +70,6 @@ type boundPair struct {
 }
 
 type boundUpdate struct {
-	val      int32
-	level    int32
-	trailPos int32
-}
-
-type holeUpdate struct {
 	val      int32
 	level    int32
 	trailPos int32
@@ -92,12 +85,12 @@ type updateStamp struct {
 func NewAssignments() *Assignments {
 	revTrail := NewTrail()
 	return &Assignments{
-		revTrail:      revTrail,
-		reasons:       NewReasonStore(),
-		tracker:       NewPredicateTracker(revTrail),
-		trail:         make([]TrailEntry, 0, 128),
-		conflictBuf:   make([]Predicate, 0, 16),
-		skipReasonBuf: make([]Predicate, 0, 16),
+		revTrail:    revTrail,
+		reasons:     NewReasonStore(),
+		tracker:     NewPredicateTracker(revTrail),
+		trail:       make([]TrailEntry, 0, 128),
+		conflictBuf: make([]Predicate, 0, 16),
+		reasonBuf:   make([]Predicate, 0, 16),
 	}
 }
 
@@ -133,7 +126,6 @@ func (a *Assignments) NewDomain(lb, ub int32) DomainID {
 	a.initBounds = append(a.initBounds, pair)
 	a.lbUpdates = append(a.lbUpdates, nil)
 	a.ubUpdates = append(a.ubUpdates, nil)
-	a.holeUpdates = append(a.holeUpdates, nil)
 	a.holes = append(a.holes, nil)
 	a.tracker.AddVariable()
 	return id
@@ -219,10 +211,7 @@ func (a *Assignments) BacktrackTo(level int) {
 				a.bounds[dom].ub = a.initBounds[dom].ub
 			}
 		case PredNE:
-			hups := a.holeUpdates[dom]
-			v := hups[len(hups)-1].val
-			a.holeUpdates[dom] = hups[:len(hups)-1]
-			delete(a.holes[dom], v)
+			delete(a.holes[dom], p.Value())
 		}
 	}
 
@@ -303,10 +292,7 @@ func (a *Assignments) VarLowerBound(v IntVar) int32 {
 	if v.IsConst() {
 		return v.Offset
 	}
-	if v.Scale > 0 {
-		return int32(int64(v.Scale)*int64(a.bounds[v.ID].lb) + int64(v.Offset))
-	}
-	return int32(int64(v.Scale)*int64(a.bounds[v.ID].ub) + int64(v.Offset))
+	return affineLowerBound(v, a.bounds[v.ID])
 }
 
 // VarUpperBound returns the current upper bound of affine view v.
@@ -314,10 +300,7 @@ func (a *Assignments) VarUpperBound(v IntVar) int32 {
 	if v.IsConst() {
 		return v.Offset
 	}
-	if v.Scale > 0 {
-		return int32(int64(v.Scale)*int64(a.bounds[v.ID].ub) + int64(v.Offset))
-	}
-	return int32(int64(v.Scale)*int64(a.bounds[v.ID].lb) + int64(v.Offset))
+	return affineUpperBound(v, a.bounds[v.ID])
 }
 
 // VarInitLowerBound returns the initial lower bound of affine view v.
@@ -325,10 +308,7 @@ func (a *Assignments) VarInitLowerBound(v IntVar) int32 {
 	if v.IsConst() {
 		return v.Offset
 	}
-	if v.Scale > 0 {
-		return int32(int64(v.Scale)*int64(a.initBounds[v.ID].lb) + int64(v.Offset))
-	}
-	return int32(int64(v.Scale)*int64(a.initBounds[v.ID].ub) + int64(v.Offset))
+	return affineLowerBound(v, a.initBounds[v.ID])
 }
 
 // VarInitUpperBound returns the initial upper bound of affine view v.
@@ -336,10 +316,7 @@ func (a *Assignments) VarInitUpperBound(v IntVar) int32 {
 	if v.IsConst() {
 		return v.Offset
 	}
-	if v.Scale > 0 {
-		return int32(int64(v.Scale)*int64(a.initBounds[v.ID].ub) + int64(v.Offset))
-	}
-	return int32(int64(v.Scale)*int64(a.initBounds[v.ID].lb) + int64(v.Offset))
+	return affineUpperBound(v, a.initBounds[v.ID])
 }
 
 // VarContains reports whether val is currently in the domain of affine view v.
@@ -386,7 +363,7 @@ func (a *Assignments) VarDomainSizeEstimate(v IntVar) int64 {
 // Eval evaluates predicate p under the current domain state.
 func (a *Assignments) Eval(p Predicate) TruthValue {
 	dom := p.Domain()
-	if dom >= falseDomain {
+	if dom.isSentinel() {
 		switch dom {
 		case trueDomain:
 			return TruthTrue
@@ -459,7 +436,7 @@ func (a *Assignments) IsUnknown(p Predicate) bool {
 // at initial domain setup, and (0, 0, false) if p is not currently true.
 func (a *Assignments) UpdateInfo(p Predicate) (dl, trailPos int32, ok bool) {
 	dom := p.Domain()
-	if dom >= falseDomain {
+	if dom.isSentinel() {
 		if dom == trueDomain {
 			return 0, -1, true
 		}
@@ -488,6 +465,9 @@ func (a *Assignments) UpdateInfo(p Predicate) (dl, trailPos int32, ok bool) {
 		if v < initB.lb || v > initB.ub {
 			return 0, -1, true
 		}
+		// Check explicit holes before current bounds: a hole skipped by a later
+		// bound update appears in that bound's reason, so returning the bound's
+		// trailPos would create a cycle in the implication graph.
 		if m := a.holes[dom]; m != nil {
 			if stamp, found := m[v]; found {
 				return stamp.level, stamp.trailPos, true
@@ -507,39 +487,13 @@ func (a *Assignments) UpdateInfo(p Predicate) (dl, trailPos int32, ok bool) {
 // LowerBoundAtLevel returns the lower bound of id as of the end of decision
 // level dl via binary search (used by CPIP asserting checks before backtracking).
 func (a *Assignments) LowerBoundAtLevel(id DomainID, dl int32) int32 {
-	updates := a.lbUpdates[id]
-	if len(updates) == 0 || updates[0].level > dl {
-		return a.initBounds[id].lb
-	}
-	lo, hi := 0, len(updates)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if updates[mid].level <= dl {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return updates[lo-1].val
+	return boundAtLevel(a.lbUpdates[id], a.initBounds[id].lb, dl)
 }
 
 // UpperBoundAtLevel returns the upper bound of id as of the end of decision
 // level dl via binary search (used by CPIP asserting checks before backtracking).
 func (a *Assignments) UpperBoundAtLevel(id DomainID, dl int32) int32 {
-	updates := a.ubUpdates[id]
-	if len(updates) == 0 || updates[0].level > dl {
-		return a.initBounds[id].ub
-	}
-	lo, hi := 0, len(updates)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if updates[mid].level <= dl {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return updates[lo-1].val
+	return boundAtLevel(a.ubUpdates[id], a.initBounds[id].ub, dl)
 }
 
 // ContainsAtLevel reports whether val belonged to domain id as of the end of
@@ -558,7 +512,7 @@ func (a *Assignments) ContainsAtLevel(id DomainID, val, dl int32) bool {
 
 func (a *Assignments) post(p Predicate, reason ReasonRef, isDecision bool) (bool, []Predicate) {
 	dom := p.Domain()
-	if dom >= falseDomain {
+	if dom.isSentinel() {
 		if dom == trueDomain {
 			return true, nil
 		}
@@ -690,8 +644,10 @@ func (a *Assignments) removeLowerBoundary(x DomainID, v, ub int32, reason Reason
 		return a.postLowerBound(x, v+1, combined, false)
 	}
 
-	// Preserve exact NogoodReason or decision predicate at pos1, then push an
-	// explicit hole-skipping lower bound at pos2 explained by [x >= v] and holes.
+	// Zero-copy NogoodReason refers directly to [x != v], and a decision [x != v]
+	// must stay [x != v] so negating it yields [x == v] rather than [x <= v].
+	// Record [x != v] first, then skip it into an explicit bound entry explained
+	// by [x >= v] and every skipped hole.
 	a.pushHoleEntry(x, v, reason, isDecision)
 	finalLB := a.skipLowerHoles(x, v)
 	a.tracker.OnLowerBound(x, v, finalLB, ub)
@@ -721,14 +677,14 @@ func (a *Assignments) removeUpperBoundary(x DomainID, lb, v int32, reason Reason
 // pushing a single explicit trail entry [x >= finalLB] explained by [x >= start]
 // and every skipped hole [x != h].
 func (a *Assignments) skipLowerHoles(x DomainID, start int32) int32 {
-	buf := a.skipReasonBuf[:0]
+	buf := a.reasonBuf[:0]
 	buf = append(buf, PredLowerBound(x, start))
 	cur := start
 	for a.hasHole(x, cur) {
 		buf = append(buf, PredNotEqual(x, cur))
 		cur++
 	}
-	a.skipReasonBuf = buf
+	a.reasonBuf = buf
 	skipReason := a.reasons.Push(buf)
 	a.pushLowerBoundEntry(x, cur, skipReason, false)
 	return cur
@@ -738,14 +694,14 @@ func (a *Assignments) skipLowerHoles(x DomainID, start int32) int32 {
 // pushing a single explicit trail entry [x <= finalUB] explained by [x <= start]
 // and every skipped hole [x != h].
 func (a *Assignments) skipUpperHoles(x DomainID, start int32) int32 {
-	buf := a.skipReasonBuf[:0]
+	buf := a.reasonBuf[:0]
 	buf = append(buf, PredUpperBound(x, start))
 	cur := start
 	for a.hasHole(x, cur) {
 		buf = append(buf, PredNotEqual(x, cur))
 		cur--
 	}
-	a.skipReasonBuf = buf
+	a.reasonBuf = buf
 	skipReason := a.reasons.Push(buf)
 	a.pushUpperBoundEntry(x, cur, skipReason, false)
 	return cur
@@ -784,7 +740,6 @@ func (a *Assignments) pushHoleEntry(x DomainID, v int32, reason ReasonRef, isDec
 		a.holes[x] = make(map[int32]updateStamp, 4)
 	}
 	a.holes[x][v] = updateStamp{level: dl, trailPos: pos}
-	a.holeUpdates[x] = append(a.holeUpdates[x], holeUpdate{val: v, level: dl, trailPos: pos})
 	a.trail = append(a.trail, TrailEntry{
 		Pred:       PredNotEqual(x, v),
 		Reason:     reason,
@@ -793,6 +748,7 @@ func (a *Assignments) pushHoleEntry(x DomainID, v int32, reason ReasonRef, isDec
 	})
 }
 
+// updateInfoGE binary-searches lbUpdates[x] for the earliest update with val >= v.
 func (a *Assignments) updateInfoGE(x DomainID, v int32) (dl, trailPos int32, ok bool) {
 	if v <= a.initBounds[x].lb {
 		return 0, -1, true
@@ -814,6 +770,7 @@ func (a *Assignments) updateInfoGE(x DomainID, v int32) (dl, trailPos int32, ok 
 	return u.level, u.trailPos, true
 }
 
+// updateInfoLE binary-searches ubUpdates[x] for the earliest update with val <= v.
 func (a *Assignments) updateInfoLE(x DomainID, v int32) (dl, trailPos int32, ok bool) {
 	if v >= a.initBounds[x].ub {
 		return 0, -1, true
@@ -861,12 +818,12 @@ func (a *Assignments) currentUBLevel(x DomainID) int32 {
 }
 
 func (a *Assignments) combineReasonWith(reason ReasonRef, extra Predicate) ReasonRef {
-	buf := a.skipReasonBuf[:0]
+	buf := a.reasonBuf[:0]
 	if reason != NoReason {
 		buf = append(buf, a.reasons.Slice(reason)...)
 	}
 	buf = append(buf, extra)
-	a.skipReasonBuf = buf
+	a.reasonBuf = buf
 	return a.reasons.Push(buf)
 }
 
@@ -888,4 +845,36 @@ func (a *Assignments) notifyObserver(x DomainID, ev DomainEvent, assigned bool) 
 		ev |= EventAssign
 	}
 	a.observer.OnDomainEvent(x, ev)
+}
+
+// boundAtLevel returns the bound value at the end of decision level dl,
+// binary-searching for the last update with level <= dl.
+func boundAtLevel(updates []boundUpdate, initVal, dl int32) int32 {
+	if len(updates) == 0 || updates[0].level > dl {
+		return initVal
+	}
+	lo, hi := 0, len(updates)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if updates[mid].level <= dl {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return updates[lo-1].val
+}
+
+func affineLowerBound(v IntVar, b boundPair) int32 {
+	if v.Scale > 0 {
+		return int32(int64(v.Scale)*int64(b.lb) + int64(v.Offset))
+	}
+	return int32(int64(v.Scale)*int64(b.ub) + int64(v.Offset))
+}
+
+func affineUpperBound(v IntVar, b boundPair) int32 {
+	if v.Scale > 0 {
+		return int32(int64(v.Scale)*int64(b.ub) + int64(v.Offset))
+	}
+	return int32(int64(v.Scale)*int64(b.lb) + int64(v.Offset))
 }

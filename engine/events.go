@@ -102,11 +102,16 @@ type SearchEvent struct {
 type Options struct {
 	VariableDecay float64
 	NogoodDecay   float64
-	MaxConflicts  int64
-	Timeout       time.Duration
-	PhaseSaving   bool
-	UseCPIP       bool
-	OnEvent       func(SearchEvent)
+	// MaxConflicts limits total search conflicts; negative values disable the limit.
+	MaxConflicts int64
+	// Timeout limits wall-clock solve duration; negative values disable the limit.
+	Timeout     time.Duration
+	PhaseSaving bool
+	// UseCPIP enables Conflict-Driven Predicate Inference Propagation, stopping
+	// conflict analysis early when a single-variable predicate set will propagate
+	// at the backtrack level (otherwise standard 1UIP resolution is used).
+	UseCPIP bool
+	OnEvent func(SearchEvent)
 
 	// ConflictBeforeReduce is the conflict budget before the first nogood DB
 	// reduction. If 0, DefaultOptions.ConflictBeforeReduce is used.

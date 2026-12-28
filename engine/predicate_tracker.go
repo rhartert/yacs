@@ -12,6 +12,7 @@ const NoPredicateID PredicateID = math.MaxUint32
 const (
 	minSentinelIdx uint32 = 0
 	maxSentinelIdx uint32 = 1
+	numSentinels          = 2
 )
 
 // PredicateTracker maps atomic predicates to dense PredicateIDs and efficiently
@@ -59,24 +60,8 @@ func NewPredicateTracker(trail *Trail) *PredicateTracker {
 // AddVariable registers a new domain variable with empty sentinel nodes.
 func (pt *PredicateTracker) AddVariable() {
 	nodes := []trackedNode{
-		{
-			value:   math.MinInt32,
-			smaller: minSentinelIdx,
-			greater: maxSentinelIdx,
-			geID:    NoPredicateID,
-			leID:    NoPredicateID,
-			eqID:    NoPredicateID,
-			neID:    NoPredicateID,
-		},
-		{
-			value:   math.MaxInt32,
-			smaller: minSentinelIdx,
-			greater: maxSentinelIdx,
-			geID:    NoPredicateID,
-			leID:    NoPredicateID,
-			eqID:    NoPredicateID,
-			neID:    NoPredicateID,
-		},
+		newTrackedNode(math.MinInt32, minSentinelIdx, maxSentinelIdx),
+		newTrackedNode(math.MaxInt32, minSentinelIdx, maxSentinelIdx),
 	}
 	pt.vars = append(pt.vars, varTracker{
 		nodes:    nodes,
@@ -160,7 +145,7 @@ func (pt *PredicateTracker) OnLowerBound(x DomainID, oldLB, newLB, ub int32) {
 		return
 	}
 	vt := &pt.vars[x]
-	if len(vt.nodes) == 2 {
+	if !vt.hasTracked() {
 		return
 	}
 
@@ -203,7 +188,7 @@ func (pt *PredicateTracker) OnUpperBound(x DomainID, lb, oldUB, newUB int32) {
 		return
 	}
 	vt := &pt.vars[x]
-	if len(vt.nodes) == 2 {
+	if !vt.hasTracked() {
 		return
 	}
 
@@ -274,6 +259,12 @@ func (pt *PredicateTracker) emit(id PredicateID) {
 	}
 }
 
+func (vt *varTracker) hasTracked() bool {
+	return len(vt.nodes) > numSentinels
+}
+
+// getOrInsertNode returns the node index for val, inserting it into the sorted
+// doubly-linked list by walking from the nearest frontier (minIdx or maxIdx).
 func (vt *varTracker) getOrInsertNode(val int32, minIdx, maxIdx uint32) uint32 {
 	if vt.valToNode == nil {
 		vt.valToNode = make(map[int32]uint32, 4)
@@ -282,23 +273,18 @@ func (vt *varTracker) getOrInsertNode(val int32, minIdx, maxIdx uint32) uint32 {
 		return idx
 	}
 
-	// Locate predecessor node with nodes[prev].value < val < nodes[next].value.
 	var prev uint32
-	switch {
-	case val < vt.nodes[minIdx].value:
+	if val < vt.nodes[minIdx].value {
 		cur := minIdx
 		for vt.nodes[cur].value > val {
 			cur = vt.nodes[cur].smaller
 		}
 		prev = cur
-	case val > vt.nodes[maxIdx].value:
-		cur := maxIdx
-		for vt.nodes[vt.nodes[cur].greater].value < val {
-			cur = vt.nodes[cur].greater
-		}
-		prev = cur
-	default:
+	} else {
 		cur := minIdx
+		if val > vt.nodes[maxIdx].value {
+			cur = maxIdx
+		}
 		for vt.nodes[vt.nodes[cur].greater].value < val {
 			cur = vt.nodes[cur].greater
 		}
@@ -307,19 +293,23 @@ func (vt *varTracker) getOrInsertNode(val int32, minIdx, maxIdx uint32) uint32 {
 
 	next := vt.nodes[prev].greater
 	newIdx := uint32(len(vt.nodes))
-	vt.nodes = append(vt.nodes, trackedNode{
-		value:   val,
-		smaller: prev,
-		greater: next,
-		geID:    NoPredicateID,
-		leID:    NoPredicateID,
-		eqID:    NoPredicateID,
-		neID:    NoPredicateID,
-	})
+	vt.nodes = append(vt.nodes, newTrackedNode(val, prev, next))
 	vt.nodes[prev].greater = newIdx
 	vt.nodes[next].smaller = newIdx
 	vt.valToNode[val] = newIdx
 	return newIdx
+}
+
+func newTrackedNode(val int32, smaller, greater uint32) trackedNode {
+	return trackedNode{
+		value:   val,
+		smaller: smaller,
+		greater: greater,
+		geID:    NoPredicateID,
+		leID:    NoPredicateID,
+		eqID:    NoPredicateID,
+		neID:    NoPredicateID,
+	}
 }
 
 func (n *trackedNode) slot(kind PredicateKind) *PredicateID {

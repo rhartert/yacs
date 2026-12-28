@@ -168,7 +168,7 @@ func (p Predicate) IsConst() bool {
 // negates to [x != v], and TruePredicate negates to FalsePredicate.
 func (p Predicate) Not() Predicate {
 	dom := p.Domain()
-	if dom >= falseDomain {
+	if dom.isSentinel() {
 		switch dom {
 		case trueDomain:
 			return FalsePredicate
@@ -203,4 +203,8 @@ func (p Predicate) String() string {
 	default:
 		return fmt.Sprintf("[x%d %s %d]", p.Domain(), p.Kind(), p.Value())
 	}
+}
+
+func (d DomainID) isSentinel() bool {
+	return d >= falseDomain
 }

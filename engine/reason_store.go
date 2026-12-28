@@ -1,11 +1,5 @@
 package engine
 
-const (
-	nogoodTagBit uint64 = 1 << 63
-	reasonLenBit        = 32
-	reasonMask31 uint64 = (1 << 31) - 1
-)
-
 // ReasonRef is a compact 8-byte tagged reference to the explanation of a
 // propagated predicate.
 //
@@ -23,7 +17,7 @@ func NogoodReason(nogoodID, propagatedIdx uint32) ReasonRef {
 	return ReasonRef(
 		nogoodTagBit |
 			uint64(nogoodID) |
-			((uint64(propagatedIdx) & reasonMask31) << reasonLenBit),
+			((uint64(propagatedIdx) & reasonMask31) << reasonUpperShift),
 	)
 }
 
@@ -39,7 +33,7 @@ func (r ReasonRef) NogoodID() uint32 {
 
 // PropagatedIdx extracts the index of the propagated predicate within a nogood ReasonRef.
 func (r ReasonRef) PropagatedIdx() uint32 {
-	return uint32((uint64(r) >> reasonLenBit) & reasonMask31)
+	return uint32((uint64(r) >> reasonUpperShift) & reasonMask31)
 }
 
 // ReasonStore stores eager propagator explanation slices in a flat arena
@@ -143,7 +137,7 @@ func (rs *ReasonStore) Slice(ref ReasonRef) []Predicate {
 		return nil
 	}
 	offset := uint32(ref)
-	length := uint32((uint64(ref) >> reasonLenBit) & reasonMask31)
+	length := uint32((uint64(ref) >> reasonUpperShift) & reasonMask31)
 	end := offset + length
 	return rs.arena[offset:end:end]
 }
@@ -153,6 +147,12 @@ func (rs *ReasonStore) ArenaLen() int {
 	return len(rs.arena)
 }
 
+const (
+	nogoodTagBit     uint64 = 1 << 63
+	reasonUpperShift        = 32 // bit offset of length (eager) or propagatedIdx (nogood)
+	reasonMask31     uint64 = (1 << 31) - 1
+)
+
 func eagerReasonRef(offset, length uint32) ReasonRef {
-	return ReasonRef(uint64(offset) | ((uint64(length) & reasonMask31) << reasonLenBit))
+	return ReasonRef(uint64(offset) | ((uint64(length) & reasonMask31) << reasonUpperShift))
 }

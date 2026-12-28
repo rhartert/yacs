@@ -6,7 +6,8 @@ type TrailedUint64ID uint32
 
 // Trail manages reversible uint64 slots with decision-level checkpoints.
 // Each slot is saved at most once per decision level (deduplicated via
-// lastSaved) and restored in reverse order on BacktrackTo.
+// lastSaved) and restored in reverse order on BacktrackTo. Level-0 writes are
+// never recorded on the undo stack because slots initialize with lastSaved == 0.
 type Trail struct {
 	values      []uint64
 	lastSaved   []int32

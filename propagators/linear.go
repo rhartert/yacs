@@ -16,23 +16,42 @@ import (
 // lifting: for any propagated bound [x_i <= newUB] (scale_i > 0), the slack
 // s_i*(newUB+1) - rhsForI - 1 is distributed across other terms j != i without
 // ever dropping Σ_{j!=i} liftedMin_j + s_i*(newUB+1) to or below rhs.
+const (
+	pairNone uint8 = 0
+	pairFlag uint8 = 1
+	pairNeg0 uint8 = 2
+	pairNeg1 uint8 = 4
+	pairPP   uint8 = pairFlag
+	pairPN   uint8 = pairFlag | pairNeg1
+	pairNP   uint8 = pairFlag | pairNeg0
+	pairNN   uint8 = pairFlag | pairNeg0 | pairNeg1
+)
+
 type LinearLE struct {
 	terms    []linearTerm
 	rhs      int64
 	guard    engine.Predicate
 	hasGuard bool
 	vacuous  bool
+	pairKind uint8
 
 	// Reusable per-Propagate scratch buffers (zero steady-state allocations).
 	minTerms  []int64
 	curBounds []int64
 	reasonBuf []engine.Predicate
+
+	// Cached fields for the 2-term unguarded unit-scale fast path.
+	id0        engine.DomainID
+	id1        engine.DomainID
+	initMin0   int32
+	initMin1   int32
+	pairReason [2]engine.Predicate
 }
 
 type linearTerm struct {
 	id      engine.DomainID
+	initMin int32 // initLB(id) if scale > 0, else initUB(id)
 	scale   int64
-	initMin int64 // initLB(id) if scale > 0, else initUB(id)
 }
 
 // NewLinearLE creates an unconditional propagator enforcing Σ terms[i] <= rhs.
@@ -80,12 +99,20 @@ func (p *LinearLE) Init(ctx *engine.InitContext) error {
 		t := &p.terms[i]
 		base := engine.NewIntVar(t.id)
 		if t.scale > 0 {
-			t.initMin = int64(ctx.InitLowerBound(base))
+			t.initMin = ctx.InitLowerBound(base)
 			ctx.WatchDomain(t.id, engine.EventLowerBound)
 		} else {
-			t.initMin = int64(ctx.InitUpperBound(base))
+			t.initMin = ctx.InitUpperBound(base)
 			ctx.WatchDomain(t.id, engine.EventUpperBound)
 		}
+	}
+
+	if p.pairKind != pairNone {
+		p.id0 = p.terms[0].id
+		p.id1 = p.terms[1].id
+		p.initMin0 = p.terms[0].initMin
+		p.initMin1 = p.terms[1].initMin
+		return nil
 	}
 
 	n := len(p.terms)
@@ -98,6 +125,12 @@ func (p *LinearLE) Init(ctx *engine.InitContext) error {
 // Propagate enforces (guard ->) Σ terms[i] <= rhs using int64 sums and
 // slack-lifted explanations.
 func (p *LinearLE) Propagate(ctx *engine.PropagationContext) bool {
+	if p.pairKind == pairPN {
+		return p.propagatePairPN(ctx)
+	}
+	if p.pairKind != pairNone {
+		return p.propagatePair(ctx)
+	}
 	if p.vacuous {
 		return true
 	}
@@ -135,6 +168,205 @@ func (p *LinearLE) Propagate(ctx *engine.PropagationContext) bool {
 	return true
 }
 
+// propagatePairPN propagates the unguarded unit-scale difference constraint
+// x0 - x1 <= rhs (e.g. RCPSP precedence s_i + dur_i <= s_j) without loops or
+// scratch-slice indirection, matching the general path's check order and
+// slack-lifted explanation semantics exactly.
+func (p *LinearLE) propagatePairPN(ctx *engine.PropagationContext) bool {
+	base0 := engine.NewIntVar(p.id0)
+	base1 := engine.NewIntVar(p.id1)
+	lb0 := ctx.LowerBound(base0)
+	ub1 := ctx.UpperBound(base1)
+	b0 := int64(lb0)
+	b1 := int64(ub1)
+	minSum := b0 - b1
+	if minSum > p.rhs {
+		slack := minSum - p.rhs - 1
+		n := 0
+		init0 := int64(p.initMin0)
+		if steps := b0 - init0; steps > 0 {
+			cur := b0
+			if slack > 0 {
+				relax := min(slack, steps)
+				slack -= relax
+				cur -= relax
+			}
+			if cur > init0 {
+				p.pairReason[n] = engine.PredLowerBound(p.id0, int32(cur))
+				n++
+			}
+		}
+		init1 := int64(p.initMin1)
+		if steps := init1 - b1; steps > 0 {
+			cur := b1
+			if slack > 0 {
+				cur += min(slack, steps)
+			}
+			if cur < init1 {
+				p.pairReason[n] = engine.PredUpperBound(p.id1, int32(cur))
+				n++
+			}
+		}
+		return ctx.Conflict(p.pairReason[:n])
+	}
+
+	// Tighten term 0 (x0 <= rhs + x1).
+	newUB := p.rhs + b1
+	if int64(ctx.UpperBound(base0)) > newUB {
+		var reason []engine.Predicate
+		if ub1 < p.initMin1 {
+			p.pairReason[0] = engine.PredUpperBound(p.id1, ub1)
+			reason = p.pairReason[:1]
+		}
+		if !ctx.Post(clampedLE(p.id0, newUB), reason) {
+			return false
+		}
+	}
+
+	// Tighten term 1 (x1 >= x0 - rhs) using original lb0 to match general path.
+	newLB := b0 - p.rhs
+	if int64(ctx.LowerBound(base1)) < newLB {
+		var reason []engine.Predicate
+		if lb0 > p.initMin0 {
+			p.pairReason[0] = engine.PredLowerBound(p.id0, lb0)
+			reason = p.pairReason[:1]
+		}
+		return ctx.Post(clampedGE(p.id1, newLB), reason)
+	}
+	return true
+}
+
+// propagatePair propagates unguarded 2-term unit-scale constraints for pairPP,
+// pairNP, and pairNN, preserving exact check order and slack-lifted reasons.
+func (p *LinearLE) propagatePair(ctx *engine.PropagationContext) bool {
+	neg0 := p.pairKind&pairNeg0 != 0
+	neg1 := p.pairKind&pairNeg1 != 0
+	base0 := engine.NewIntVar(p.id0)
+	base1 := engine.NewIntVar(p.id1)
+
+	var b0, b1, mt0, mt1 int64
+	if neg0 {
+		b0 = int64(ctx.UpperBound(base0))
+		mt0 = -b0
+	} else {
+		b0 = int64(ctx.LowerBound(base0))
+		mt0 = b0
+	}
+	if neg1 {
+		b1 = int64(ctx.UpperBound(base1))
+		mt1 = -b1
+	} else {
+		b1 = int64(ctx.LowerBound(base1))
+		mt1 = b1
+	}
+
+	minSum := mt0 + mt1
+	if minSum > p.rhs {
+		slack := minSum - p.rhs - 1
+		n := 0
+		var pred engine.Predicate
+		var ok bool
+		if pred, slack, ok = liftUnitTermReason(p.id0, neg0, b0, int64(p.initMin0), slack); ok {
+			p.pairReason[n] = pred
+			n++
+		}
+		if pred, _, ok = liftUnitTermReason(p.id1, neg1, b1, int64(p.initMin1), slack); ok {
+			p.pairReason[n] = pred
+			n++
+		}
+		return ctx.Conflict(p.pairReason[:n])
+	}
+
+	rhsFor0 := p.rhs - mt1
+	if neg0 {
+		newLB := -rhsFor0
+		if int64(ctx.LowerBound(base0)) < newLB {
+			var reason []engine.Predicate
+			if pred, ok := unitTermReason(p.id1, neg1, b1, int64(p.initMin1)); ok {
+				p.pairReason[0] = pred
+				reason = p.pairReason[:1]
+			}
+			if !ctx.Post(clampedGE(p.id0, newLB), reason) {
+				return false
+			}
+		}
+	} else if int64(ctx.UpperBound(base0)) > rhsFor0 {
+		var reason []engine.Predicate
+		if pred, ok := unitTermReason(p.id1, neg1, b1, int64(p.initMin1)); ok {
+			p.pairReason[0] = pred
+			reason = p.pairReason[:1]
+		}
+		if !ctx.Post(clampedLE(p.id0, rhsFor0), reason) {
+			return false
+		}
+	}
+
+	rhsFor1 := p.rhs - mt0
+	if neg1 {
+		newLB := -rhsFor1
+		if int64(ctx.LowerBound(base1)) < newLB {
+			var reason []engine.Predicate
+			if pred, ok := unitTermReason(p.id0, neg0, b0, int64(p.initMin0)); ok {
+				p.pairReason[0] = pred
+				reason = p.pairReason[:1]
+			}
+			return ctx.Post(clampedGE(p.id1, newLB), reason)
+		}
+	} else if int64(ctx.UpperBound(base1)) > rhsFor1 {
+		var reason []engine.Predicate
+		if pred, ok := unitTermReason(p.id0, neg0, b0, int64(p.initMin0)); ok {
+			p.pairReason[0] = pred
+			reason = p.pairReason[:1]
+		}
+		return ctx.Post(clampedLE(p.id1, rhsFor1), reason)
+	}
+	return true
+}
+
+func unitTermReason(id engine.DomainID, neg bool, cur, initMin int64) (engine.Predicate, bool) {
+	if neg {
+		if cur >= initMin {
+			return engine.NoPredicate, false
+		}
+		return engine.PredUpperBound(id, int32(cur)), true
+	}
+	if cur <= initMin {
+		return engine.NoPredicate, false
+	}
+	return engine.PredLowerBound(id, int32(cur)), true
+}
+
+func liftUnitTermReason(id engine.DomainID, neg bool, cur, initMin, slack int64) (engine.Predicate, int64, bool) {
+	if neg {
+		steps := initMin - cur
+		if steps <= 0 {
+			return engine.NoPredicate, slack, false
+		}
+		if slack > 0 {
+			relax := min(slack, steps)
+			slack -= relax
+			cur += relax
+			if cur >= initMin {
+				return engine.NoPredicate, slack, false
+			}
+		}
+		return engine.PredUpperBound(id, int32(cur)), slack, true
+	}
+	steps := cur - initMin
+	if steps <= 0 {
+		return engine.NoPredicate, slack, false
+	}
+	if slack > 0 {
+		relax := min(slack, steps)
+		slack -= relax
+		cur -= relax
+		if cur <= initMin {
+			return engine.NoPredicate, slack, false
+		}
+	}
+	return engine.PredLowerBound(id, int32(cur)), slack, true
+}
+
 // newLinearLE64 folds constants, offsets, and duplicate domain references into
 // canonical distinct linearTerms with an int64 right-hand side.
 func newLinearLE64(guard engine.Predicate, terms []engine.IntVar, rhs int64) *LinearLE {
@@ -148,12 +380,26 @@ func newLinearLE64(guard engine.Predicate, terms []engine.IntVar, rhs int64) *Li
 
 	merged, foldedRHS := foldLinearTerms(terms, rhs)
 	vacuous := len(merged) == 0 && foldedRHS >= 0
+	var pk uint8
+	if !vacuous && !hasGuard && len(merged) == 2 {
+		s0, s1 := merged[0].scale, merged[1].scale
+		if (s0 == 1 || s0 == -1) && (s1 == 1 || s1 == -1) {
+			pk = pairFlag
+			if s0 == -1 {
+				pk |= pairNeg0
+			}
+			if s1 == -1 {
+				pk |= pairNeg1
+			}
+		}
+	}
 	return &LinearLE{
 		terms:    merged,
 		rhs:      foldedRHS,
 		guard:    guard,
 		hasGuard: hasGuard,
 		vacuous:  vacuous,
+		pairKind: pk,
 	}
 }
 
@@ -282,8 +528,9 @@ func (p *LinearLE) buildSumReason(exclude int, slack int64, includeGuard bool) [
 			continue
 		}
 		cur := p.curBounds[j]
+		initMin := int64(t.initMin)
 		if t.scale > 0 {
-			steps := cur - t.initMin
+			steps := cur - initMin
 			if steps <= 0 {
 				continue
 			}
@@ -297,14 +544,14 @@ func (p *LinearLE) buildSumReason(exclude int, slack int64, includeGuard bool) [
 					slack -= relax * t.scale
 				}
 				cur -= relax
-				if cur <= t.initMin {
+				if cur <= initMin {
 					continue
 				}
 			}
 			buf = append(buf, engine.PredLowerBound(t.id, int32(cur)))
 		} else {
 			absScale := -t.scale
-			steps := t.initMin - cur
+			steps := initMin - cur
 			if steps <= 0 {
 				continue
 			}
@@ -318,7 +565,7 @@ func (p *LinearLE) buildSumReason(exclude int, slack int64, includeGuard bool) [
 					slack -= relax * absScale
 				}
 				cur += relax
-				if cur >= t.initMin {
+				if cur >= initMin {
 					continue
 				}
 			}

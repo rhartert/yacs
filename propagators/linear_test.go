@@ -441,3 +441,135 @@ func TestLinearLEZeroAllocPropagate(t *testing.T) {
 		t.Fatalf("buildSumReason allocated %.1f times/run, want 0", allocs)
 	}
 }
+
+func TestLinearLEPairFastPathEquivalence(t *testing.T) {
+	// Compare the 2-term unguarded unit-scale fast path against the general path
+	// (pairKind = pairNone) across all 4 sign combinations, verifying identical
+	// status, UNSAT core predicates, solution counts, and solver statistics.
+	rng := rand.New(rand.NewSource(99))
+	signs := [][2]int32{{1, 1}, {1, -1}, {-1, 1}, {-1, -1}}
+
+	for _, sgn := range signs {
+		for trial := range 200 {
+			lo0 := int32(rng.Intn(11) - 5)
+			hi0 := lo0 + int32(rng.Intn(12)+2)
+			lo1 := int32(rng.Intn(11) - 5)
+			hi1 := lo1 + int32(rng.Intn(12)+2)
+			rhs := int32(rng.Intn(31) - 15)
+
+			nlo0 := lo0 + int32(rng.Intn(int(hi0-lo0+1)))
+			nhi0 := nlo0 + int32(rng.Intn(int(hi0-nlo0+1)))
+			nlo1 := lo1 + int32(rng.Intn(int(hi1-lo1+1)))
+			nhi1 := nlo1 + int32(rng.Intn(int(hi1-nlo1+1)))
+
+			run := func(forceGeneral bool) (engine.Status, []engine.Predicate, engine.Statistics) {
+				s := engine.NewSolver()
+				x0 := s.NewIntVar(lo0, hi0)
+				x1 := s.NewIntVar(lo1, hi1)
+				p := NewLinearLE([]engine.IntVar{x0.ScaleBy(sgn[0]), x1.ScaleBy(sgn[1])}, rhs)
+				if forceGeneral {
+					p.pairKind = pairNone
+				}
+				if err := s.AddPropagator(p); err != nil {
+					t.Fatal(err)
+				}
+				assumps := []engine.Predicate{x0.GE(nlo0), x0.LE(nhi0), x1.GE(nlo1), x1.LE(nhi1)}
+				st, core := s.SolveWithAssumptions(assumps)
+				return st, core, s.Statistics()
+			}
+
+			stFast, coreFast, statsFast := run(false)
+			stGen, coreGen, statsGen := run(true)
+			if stFast != stGen {
+				t.Fatalf("signs=%v trial=%d: status fast=%v != gen=%v", sgn, trial, stFast, stGen)
+			}
+			if len(coreFast) != len(coreGen) {
+				t.Fatalf("signs=%v trial=%d: core fast=%v != gen=%v", sgn, trial, coreFast, coreGen)
+			}
+			for i := range coreFast {
+				if coreFast[i] != coreGen[i] {
+					t.Fatalf("signs=%v trial=%d: core[%d] fast=%v != gen=%v", sgn, trial, i, coreFast[i], coreGen[i])
+				}
+			}
+			if statsFast.Conflicts != statsGen.Conflicts || statsFast.Decisions != statsGen.Decisions || statsFast.Propagations != statsGen.Propagations {
+				t.Fatalf("signs=%v trial=%d: stats fast=%+v != gen=%+v", sgn, trial, statsFast, statsGen)
+			}
+		}
+
+		// Compare full SolveAll counts and statistics (exercises both propagation
+		// and conflict slack lifting with exact literal order).
+		sFast := engine.NewSolver()
+		f0 := sFast.NewIntVar(0, 15)
+		f1 := sFast.NewIntVar(0, 15)
+		sGen := engine.NewSolver()
+		g0 := sGen.NewIntVar(0, 15)
+		g1 := sGen.NewIntVar(0, 15)
+
+		pFast := NewLinearLE([]engine.IntVar{f0.ScaleBy(sgn[0]), f1.ScaleBy(sgn[1])}, -3)
+		pGen := NewLinearLE([]engine.IntVar{g0.ScaleBy(sgn[0]), g1.ScaleBy(sgn[1])}, -3)
+		pGen.pairKind = pairNone
+
+		if err := sFast.AddPropagator(pFast); err != nil {
+			t.Fatal(err)
+		}
+		if err := sGen.AddPropagator(pGen); err != nil {
+			t.Fatal(err)
+		}
+
+		cFast, cGen := 0, 0
+		stF := sFast.SolveAll([]engine.IntVar{f0, f1}, func(engine.Solution) bool { cFast++; return true })
+		stG := sGen.SolveAll([]engine.IntVar{g0, g1}, func(engine.Solution) bool { cGen++; return true })
+		if stF != stG || cFast != cGen {
+			t.Fatalf("signs=%v SolveAll mismatch: fast=(%v,%d) gen=(%v,%d)", sgn, stF, cFast, stG, cGen)
+		}
+		sf := sFast.Statistics()
+		sg := sGen.Statistics()
+		if sf.Conflicts != sg.Conflicts || sf.Decisions != sg.Decisions || sf.Propagations != sg.Propagations || sf.Restarts != sg.Restarts {
+			t.Fatalf("signs=%v stats mismatch: fast=%+v gen=%+v", sgn, sf, sg)
+		}
+	}
+
+	// Verify Init on a 2-term unit-scale constraint skips scratch-slice allocations.
+	sAlloc := engine.NewSolver()
+	a0 := sAlloc.NewIntVar(0, 10)
+	a1 := sAlloc.NewIntVar(0, 10)
+	pair := NewLinearLE([]engine.IntVar{a0, a1.Negate()}, -2)
+	if err := sAlloc.AddPropagator(pair); err != nil {
+		t.Fatal(err)
+	}
+	if pair.pairKind != pairPN || pair.minTerms != nil || pair.curBounds != nil || pair.reasonBuf != nil {
+		t.Fatalf("pairPN unexpectedly allocated scratch buffers: kind=%d", pair.pairKind)
+	}
+}
+
+func BenchmarkLinearLEPairUnit(b *testing.B) {
+	s := engine.NewSolver()
+	x := s.NewIntVar(0, 1000)
+	y := s.NewIntVar(0, 1000)
+	p := NewLinearLE([]engine.IntVar{x, y.Negate()}, -5)
+	if err := s.AddPropagator(p); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("pairPN_solve", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			_, _ = s.SolveWithAssumptions([]engine.Predicate{x.GE(100), y.LE(120)})
+		}
+	})
+	b.Run("general_solve", func(b *testing.B) {
+		sg := engine.NewSolver()
+		xg := sg.NewIntVar(0, 1000)
+		yg := sg.NewIntVar(0, 1000)
+		pg := NewLinearLE([]engine.IntVar{xg, yg.Negate()}, -5)
+		pg.pairKind = pairNone
+		pg.minTerms = make([]int64, 2)
+		pg.curBounds = make([]int64, 2)
+		pg.reasonBuf = make([]engine.Predicate, 0, 3)
+		if err := sg.AddPropagator(pg); err != nil {
+			b.Fatal(err)
+		}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, _ = sg.SolveWithAssumptions([]engine.Predicate{xg.GE(100), yg.LE(120)})
+		}
+	})
+}

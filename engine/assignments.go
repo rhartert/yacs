@@ -204,51 +204,63 @@ func (a *Assignments) BacktrackTo(level int) {
 	}
 
 	target := a.trailLevels[level]
-	for i := len(a.trail) - 1; i >= target; i-- {
-		p := a.trail[i].Pred
+	trail := a.trail
+	bounds := a.bounds
+	initBounds := a.initBounds
+	lbUpdates := a.lbUpdates
+	ubUpdates := a.ubUpdates
+	holes := a.holes
+	for i := len(trail) - 1; i >= target; i-- {
+		p := trail[i].Pred
 		dom := p.Domain()
 		switch p.Kind() {
 		case PredGE:
-			ups := a.lbUpdates[dom]
-			ups = ups[:len(ups)-1]
-			a.lbUpdates[dom] = ups
-			if len(ups) > 0 {
-				a.bounds[dom].lb = ups[len(ups)-1].val
+			ups := lbUpdates[dom]
+			n := len(ups) - 1
+			ups = ups[:n]
+			lbUpdates[dom] = ups
+			if n > 0 {
+				bounds[dom].lb = ups[n-1].val
 			} else {
-				a.bounds[dom].lb = a.initBounds[dom].lb
+				bounds[dom].lb = initBounds[dom].lb
 			}
 		case PredLE:
-			ups := a.ubUpdates[dom]
-			ups = ups[:len(ups)-1]
-			a.ubUpdates[dom] = ups
-			if len(ups) > 0 {
-				a.bounds[dom].ub = ups[len(ups)-1].val
+			ups := ubUpdates[dom]
+			n := len(ups) - 1
+			ups = ups[:n]
+			ubUpdates[dom] = ups
+			if n > 0 {
+				bounds[dom].ub = ups[n-1].val
 			} else {
-				a.bounds[dom].ub = a.initBounds[dom].ub
+				bounds[dom].ub = initBounds[dom].ub
 			}
 		case PredEQ:
-			lbUps := a.lbUpdates[dom]
-			lbUps = lbUps[:len(lbUps)-1]
-			a.lbUpdates[dom] = lbUps
-			if len(lbUps) > 0 {
-				a.bounds[dom].lb = lbUps[len(lbUps)-1].val
+			var b boundPair
+			lbUps := lbUpdates[dom]
+			nLB := len(lbUps) - 1
+			lbUps = lbUps[:nLB]
+			lbUpdates[dom] = lbUps
+			if nLB > 0 {
+				b.lb = lbUps[nLB-1].val
 			} else {
-				a.bounds[dom].lb = a.initBounds[dom].lb
+				b.lb = initBounds[dom].lb
 			}
-			ubUps := a.ubUpdates[dom]
-			ubUps = ubUps[:len(ubUps)-1]
-			a.ubUpdates[dom] = ubUps
-			if len(ubUps) > 0 {
-				a.bounds[dom].ub = ubUps[len(ubUps)-1].val
+			ubUps := ubUpdates[dom]
+			nUB := len(ubUps) - 1
+			ubUps = ubUps[:nUB]
+			ubUpdates[dom] = ubUps
+			if nUB > 0 {
+				b.ub = ubUps[nUB-1].val
 			} else {
-				a.bounds[dom].ub = a.initBounds[dom].ub
+				b.ub = initBounds[dom].ub
 			}
+			bounds[dom] = b
 		case PredNE:
-			delete(a.holes[dom], p.Value())
+			delete(holes[dom], p.Value())
 		}
 	}
 
-	a.trail = a.trail[:target]
+	a.trail = trail[:target]
 	a.trailLevels = a.trailLevels[:level]
 	a.decisionLevel = level
 	a.revTrail.BacktrackTo(level)
@@ -322,32 +334,44 @@ func (a *Assignments) DomainSizeEstimate(id DomainID) int64 {
 
 // VarLowerBound returns the current lower bound of affine view v.
 func (a *Assignments) VarLowerBound(v IntVar) int32 {
-	if v.IsConst() {
+	if v.ID == NoDomain || v.Scale == 0 {
 		return v.Offset
+	}
+	if v.Scale == 1 {
+		return a.bounds[v.ID].lb + v.Offset
 	}
 	return affineLowerBound(v, a.bounds[v.ID])
 }
 
 // VarUpperBound returns the current upper bound of affine view v.
 func (a *Assignments) VarUpperBound(v IntVar) int32 {
-	if v.IsConst() {
+	if v.ID == NoDomain || v.Scale == 0 {
 		return v.Offset
+	}
+	if v.Scale == 1 {
+		return a.bounds[v.ID].ub + v.Offset
 	}
 	return affineUpperBound(v, a.bounds[v.ID])
 }
 
 // VarInitLowerBound returns the initial lower bound of affine view v.
 func (a *Assignments) VarInitLowerBound(v IntVar) int32 {
-	if v.IsConst() {
+	if v.ID == NoDomain || v.Scale == 0 {
 		return v.Offset
+	}
+	if v.Scale == 1 {
+		return a.initBounds[v.ID].lb + v.Offset
 	}
 	return affineLowerBound(v, a.initBounds[v.ID])
 }
 
 // VarInitUpperBound returns the initial upper bound of affine view v.
 func (a *Assignments) VarInitUpperBound(v IntVar) int32 {
-	if v.IsConst() {
+	if v.ID == NoDomain || v.Scale == 0 {
 		return v.Offset
+	}
+	if v.Scale == 1 {
+		return a.initBounds[v.ID].ub + v.Offset
 	}
 	return affineUpperBound(v, a.initBounds[v.ID])
 }
@@ -387,8 +411,11 @@ func (a *Assignments) VarIsAssigned(v IntVar) bool {
 
 // VarValue returns the assigned value of affine view v (valid when VarIsAssigned(v)).
 func (a *Assignments) VarValue(v IntVar) int32 {
-	if v.IsConst() {
+	if v.ID == NoDomain || v.Scale == 0 {
 		return v.Offset
+	}
+	if v.Scale == 1 {
+		return a.bounds[v.ID].lb + v.Offset
 	}
 	return int32(int64(v.Scale)*int64(a.bounds[v.ID].lb) + int64(v.Offset))
 }
@@ -403,22 +430,21 @@ func (a *Assignments) VarDomainSizeEstimate(v IntVar) int64 {
 
 // Eval evaluates predicate p under the current domain state.
 func (a *Assignments) Eval(p Predicate) TruthValue {
-	dom := p.Domain()
-	if dom.isSentinel() {
-		switch dom {
-		case trueDomain:
+	if p >= FalsePredicate {
+		if p == TruePredicate {
 			return TruthTrue
-		case falseDomain:
-			return TruthFalse
-		default:
-			return TruthUnknown
 		}
+		if p == FalsePredicate {
+			return TruthFalse
+		}
+		return TruthUnknown
 	}
 
+	dom := DomainID(p >> domainShift)
 	b := a.bounds[dom]
-	v := p.Value()
-	switch p.Kind() {
-	case PredGE:
+	v := int32(p)
+	switch p & (kindMask << kindShift) {
+	case Predicate(PredGE) << kindShift:
 		if b.lb >= v {
 			return TruthTrue
 		}
@@ -426,7 +452,7 @@ func (a *Assignments) Eval(p Predicate) TruthValue {
 			return TruthFalse
 		}
 		return TruthUnknown
-	case PredLE:
+	case Predicate(PredLE) << kindShift:
 		if b.ub <= v {
 			return TruthTrue
 		}
@@ -434,7 +460,13 @@ func (a *Assignments) Eval(p Predicate) TruthValue {
 			return TruthFalse
 		}
 		return TruthUnknown
-	case PredEQ:
+	default:
+		return a.evalEqNe(dom, p.Kind(), b, v)
+	}
+}
+
+func (a *Assignments) evalEqNe(dom DomainID, kind PredicateKind, b boundPair, v int32) TruthValue {
+	if kind == PredEQ {
 		if b.lb == v && b.ub == v {
 			return TruthTrue
 		}
@@ -442,18 +474,18 @@ func (a *Assignments) Eval(p Predicate) TruthValue {
 			return TruthFalse
 		}
 		return TruthUnknown
-	default: // PredNE
-		if v < b.lb || v > b.ub {
-			return TruthTrue
-		}
-		if b.lb == v && b.ub == v {
-			return TruthFalse
-		}
-		if a.hasHole(dom, v) {
-			return TruthTrue
-		}
-		return TruthUnknown
 	}
+	// PredNE
+	if v < b.lb || v > b.ub {
+		return TruthTrue
+	}
+	if b.lb == v && b.ub == v {
+		return TruthFalse
+	}
+	if a.hasHole(dom, v) {
+		return TruthTrue
+	}
+	return TruthUnknown
 }
 
 // IsTrue reports whether p is currently entailed.
@@ -503,56 +535,133 @@ func (a *Assignments) IsUnknown(p Predicate) bool {
 
 // UpdateInfo returns the earliest (decisionLevel, trailPos) at which currently
 // true predicate p became entailed, resolving implicitly-entailed (lifted)
-// predicates via binary search. Returns (0, -1, true) for predicates entailed
-// at initial domain setup, and (0, 0, false) if p is not currently true.
+// predicates via hybrid binary search + short linear scan. Returns (0, -1, true)
+// for predicates entailed at initial domain setup, and (0, 0, false) if p is
+// not currently true.
 func (a *Assignments) UpdateInfo(p Predicate) (dl, trailPos int32, ok bool) {
-	dom := p.Domain()
-	if dom.isSentinel() {
-		if dom == trueDomain {
+	if p >= FalsePredicate {
+		if p == TruePredicate {
 			return 0, -1, true
 		}
 		return 0, 0, false
 	}
 
-	v := p.Value()
-	switch p.Kind() {
-	case PredGE:
-		return a.updateInfoGE(dom, v)
-	case PredLE:
-		return a.updateInfoLE(dom, v)
-	case PredEQ:
+	dom := DomainID(p >> domainShift)
+	v := int32(p)
+	switch p & (kindMask << kindShift) {
+	case Predicate(PredGE) << kindShift:
+		if v <= a.initBounds[dom].lb {
+			return 0, -1, true
+		}
+		updates := a.lbUpdates[dom]
+		n := len(updates)
+		// Checking updates[n-1].val avoids loading bounds[dom].lb; checking
+		// updates[n-2] before updates[0] hits the hot top-of-stack cache line.
+		if n == 0 || updates[n-1].val < v {
+			return 0, 0, false
+		}
+		if n == 1 {
+			u := updates[0]
+			return u.level, u.trailPos, true
+		}
+		if updates[n-2].val < v {
+			u := updates[n-1]
+			return u.level, u.trailPos, true
+		}
+		if updates[0].val >= v {
+			u := updates[0]
+			return u.level, u.trailPos, true
+		}
+		cur := updates[1 : n-1]
+		lo, hi := 0, len(cur)-1
+		for hi-lo > 8 {
+			mid := int(uint(lo+hi) >> 1)
+			if cur[mid].val >= v {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		for lo < hi && cur[lo].val < v {
+			lo++
+		}
+		u := cur[lo]
+		return u.level, u.trailPos, true
+	case Predicate(PredLE) << kindShift:
+		if v >= a.initBounds[dom].ub {
+			return 0, -1, true
+		}
+		updates := a.ubUpdates[dom]
+		n := len(updates)
+		if n == 0 || updates[n-1].val > v {
+			return 0, 0, false
+		}
+		if n == 1 {
+			u := updates[0]
+			return u.level, u.trailPos, true
+		}
+		if updates[n-2].val > v {
+			u := updates[n-1]
+			return u.level, u.trailPos, true
+		}
+		if updates[0].val <= v {
+			u := updates[0]
+			return u.level, u.trailPos, true
+		}
+		cur := updates[1 : n-1]
+		lo, hi := 0, len(cur)-1
+		for hi-lo > 8 {
+			mid := int(uint(lo+hi) >> 1)
+			if cur[mid].val <= v {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		for lo < hi && cur[lo].val > v {
+			lo++
+		}
+		u := cur[lo]
+		return u.level, u.trailPos, true
+	default:
+		return a.updateInfoEqNe(dom, p.Kind(), v)
+	}
+}
+
+func (a *Assignments) updateInfoEqNe(dom DomainID, kind PredicateKind, v int32) (dl, trailPos int32, ok bool) {
+	if kind == PredEQ {
 		b := a.bounds[dom]
 		if b.lb != v || b.ub != v {
 			return 0, 0, false
 		}
-		dlLB, posLB, _ := a.updateInfoGE(dom, v)
-		dlUB, posUB, _ := a.updateInfoLE(dom, v)
+		dlLB, posLB, _ := a.UpdateInfo(PredLowerBound(dom, v))
+		dlUB, posUB, _ := a.UpdateInfo(PredUpperBound(dom, v))
 		if posLB >= posUB {
 			return dlLB, posLB, true
 		}
 		return dlUB, posUB, true
-	default: // PredNE
-		initB := a.initBounds[dom]
-		if v < initB.lb || v > initB.ub {
-			return 0, -1, true
-		}
-		// Check explicit holes before current bounds: a hole skipped by a later
-		// bound update appears in that bound's reason, so returning the bound's
-		// trailPos would create a cycle in the implication graph.
-		if m := a.holes[dom]; len(m) > 0 {
-			if stamp, found := m[v]; found {
-				return stamp.level(), stamp.trailPos(), true
-			}
-		}
-		b := a.bounds[dom]
-		if v < b.lb {
-			return a.updateInfoGE(dom, v+1)
-		}
-		if v > b.ub {
-			return a.updateInfoLE(dom, v-1)
-		}
-		return 0, 0, false
 	}
+	// PredNE
+	initB := a.initBounds[dom]
+	if v < initB.lb || v > initB.ub {
+		return 0, -1, true
+	}
+	// Check explicit holes before current bounds: a hole skipped by a later
+	// bound update appears in that bound's reason, so returning the bound's
+	// trailPos would create a cycle in the implication graph.
+	if m := a.holes[dom]; len(m) > 0 {
+		if stamp, found := m[v]; found {
+			return stamp.level(), stamp.trailPos(), true
+		}
+	}
+	b := a.bounds[dom]
+	if v < b.lb {
+		return a.UpdateInfo(PredLowerBound(dom, v+1))
+	}
+	if v > b.ub {
+		return a.UpdateInfo(PredUpperBound(dom, v-1))
+	}
+	return 0, 0, false
 }
 
 // LowerBoundAtLevel returns the lower bound of id as of the end of decision
@@ -832,50 +941,6 @@ func (a *Assignments) pushHoleEntry(x DomainID, v int32, reason ReasonRef, isDec
 		Level:      dl,
 		IsDecision: isDecision,
 	})
-}
-
-// updateInfoGE binary-searches lbUpdates[x] for the earliest update with val >= v.
-func (a *Assignments) updateInfoGE(x DomainID, v int32) (dl, trailPos int32, ok bool) {
-	if v <= a.initBounds[x].lb {
-		return 0, -1, true
-	}
-	if a.bounds[x].lb < v {
-		return 0, 0, false
-	}
-	updates := a.lbUpdates[x]
-	lo, hi := 0, len(updates)-1
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if updates[mid].val >= v {
-			hi = mid
-		} else {
-			lo = mid + 1
-		}
-	}
-	u := updates[lo]
-	return u.level, u.trailPos, true
-}
-
-// updateInfoLE binary-searches ubUpdates[x] for the earliest update with val <= v.
-func (a *Assignments) updateInfoLE(x DomainID, v int32) (dl, trailPos int32, ok bool) {
-	if v >= a.initBounds[x].ub {
-		return 0, -1, true
-	}
-	if a.bounds[x].ub > v {
-		return 0, 0, false
-	}
-	updates := a.ubUpdates[x]
-	lo, hi := 0, len(updates)-1
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if updates[mid].val <= v {
-			hi = mid
-		} else {
-			lo = mid + 1
-		}
-	}
-	u := updates[lo]
-	return u.level, u.trailPos, true
 }
 
 func (a *Assignments) hasHole(x DomainID, v int32) bool {

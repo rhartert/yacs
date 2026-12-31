@@ -11,6 +11,7 @@ Guidance for coding agents working in **YACS (Yet Another CP Solver)** (`github.
 | `engine/` | CP-native CDCL core: `Predicate`, affine `IntVar`, `Trail`, `Assignments`, `ReasonStore`, `PredicateTracker`, `NogoodPropagator`, `ResolutionResolver`, `Brancher`s, priority propagation loop, `SearchEvent` telemetry, and `Solver`. |
 | `propagators/` | Explained CP propagators: `LinearLE` (with optional guard for half-reification), `ReifiedEQ`, `NotEqual`, `AllDifferent` (forward checking + Hall intervals), and `cumulative/` (`TimeTableGHS`, `TimeTableSweep`). |
 | `examples/` | Standalone runnable examples (`nqueens`, `knapsack`, `rcpsp`) and benchmark data. |
+| `docs/backlog/` | Tracked solver ideas, postponed work, and rejected experiments with rationale and revisit triggers (see `docs/backlog/README.md`). |
 
 ## Build, Lint & Test Commands
 
@@ -54,4 +55,5 @@ go test -fuzz=Fuzz -fuzztime=5s .
 - **Keep code flat and simple**: Prefer early returns, small focused helpers, and concise doc comments for non-obvious encodings and invariants.
 - **Format-free library packages**: Do not print to stdout/stderr inside `engine/`, `propagators/`, or root `yacs`; emit structured telemetry via `Options.OnEvent` (`engine.SearchEvent`).
 - Pair unit tests 1:1 with source files (`foo.go` ↔ `foo_test.go`). Validate returned solutions directly against raw problem constraints, not just expected counts or optima.
+- Check `docs/backlog/README.md` before proposing new propagators or optimizations so postponed/rejected ideas are not re-explored without new evidence.
 - Never commit profiling outputs (`cpuprof`, `memprof`) or temporary scratch files.

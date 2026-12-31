@@ -1448,3 +1448,153 @@ func TestTimeTableGHSSteadyStateZeroAlloc(t *testing.T) {
 		t.Fatalf("steady-state Propagate allocated %.1f times/run, want 0", gotCtxAllocs)
 	}
 }
+
+func TestTimeTableGHSMandatoryDemandFiltering(t *testing.T) {
+	t.Run("fixed capacity and fixed tasks omit demand_i LB from reason", func(t *testing.T) {
+		// Both tasks are fixed (maxUnfixedDem == 0), exercising the early-skip guard too.
+		s := engine.NewSolver()
+		s0 := s.NewIntVar(2, 2)
+		s1 := s.NewIntVar(2, 2)
+		d1 := s.NewIntVar(1, 10)
+		tasks := []Task{
+			{Start: s0, Duration: 3, Demand: engine.ConstVar(4)},
+			{Start: s1, Duration: 3, Demand: d1},
+		}
+		prop := NewTimeTableGHS(tasks, engine.ConstVar(6))
+		sawDemandUB := false
+		attachTimeTableVerifier(t, prop)
+		origCheckPost := prop.debug.checkPost
+		prop.debug.checkPost = func(p *TimeTableGHS, ctx *engine.PropagationContext, pred engine.Predicate, reason []engine.Predicate) {
+			origCheckPost(p, ctx, pred, reason)
+			if !d1.IsConst() && pred.Domain() == d1.ID && pred.Kind() == engine.PredLE {
+				sawDemandUB = true
+				if pred.Value() != 2 {
+					t.Fatalf("got demand UB %d, want 2", pred.Value())
+				}
+				for _, r := range reason {
+					if r.Domain() == d1.ID && r.Kind() == engine.PredGE {
+						t.Fatalf("mandatory demand reason must not include demand_i LB %s (reason=%v)", r, reason)
+					}
+				}
+			}
+		}
+
+		var gotUB int32 = -1
+		driver := &benchDriverProp{inner: prop}
+		driver.fn = func(ctx *engine.PropagationContext) bool {
+			if !prop.Propagate(ctx) {
+				return false
+			}
+			gotUB = ctx.UpperBound(d1)
+			return true
+		}
+		if err := s.AddPropagator(driver); err != nil {
+			t.Fatal(err)
+		}
+		if !sawDemandUB || gotUB != 2 {
+			t.Fatalf("sawDemandUB=%v gotUB=%d, want (true, 2)", sawDemandUB, gotUB)
+		}
+	})
+
+	t.Run("variable capacity and slack lifting", func(t *testing.T) {
+		// Task 0 has MP [2, 5) with demand in [3, 6], Task 1 has MP [2, 4) with demand in [2, 9].
+		// Cap in [1, 8]. Task 1 must be tightened to <= 8 - 3 = 5 at root without including d1 LB.
+		s := engine.NewSolver()
+		s0 := s.NewIntVar(1, 2) // dur 4 => MP [2, 5)
+		d0 := s.NewIntVar(3, 6)
+		s1 := s.NewIntVar(2, 2) // dur 2 => MP [2, 4)
+		d1 := s.NewIntVar(2, 9)
+		capVar := s.NewIntVar(1, 8)
+		prop := NewTimeTableGHS([]Task{
+			{Start: s0, Duration: 4, Demand: d0},
+			{Start: s1, Duration: 2, Demand: d1},
+		}, capVar)
+
+		sawD1UB := false
+		attachTimeTableVerifier(t, prop)
+		origCheckPost := prop.debug.checkPost
+		prop.debug.checkPost = func(p *TimeTableGHS, ctx *engine.PropagationContext, pred engine.Predicate, reason []engine.Predicate) {
+			origCheckPost(p, ctx, pred, reason)
+			if pred.Domain() == d1.ID && pred.Kind() == engine.PredLE {
+				sawD1UB = true
+				for _, r := range reason {
+					if r.Domain() == d1.ID && r.Kind() == engine.PredGE {
+						t.Fatalf("reason for %s unexpectedly contained demand_1 LB %s", pred, r)
+					}
+				}
+			}
+		}
+
+		var gotD1UB, gotD0UB int32 = -1, -1
+		driver := &benchDriverProp{inner: prop}
+		driver.fn = func(ctx *engine.PropagationContext) bool {
+			if !prop.Propagate(ctx) {
+				return false
+			}
+			gotD0UB = ctx.UpperBound(d0)
+			gotD1UB = ctx.UpperBound(d1)
+			return true
+		}
+		if err := s.AddPropagator(driver); err != nil {
+			t.Fatal(err)
+		}
+		if !sawD1UB || gotD1UB != 5 || gotD0UB != 6 {
+			t.Fatalf("sawD1UB=%v gotD0UB=%d gotD1UB=%d, want (true, 6, 5)", sawD1UB, gotD0UB, gotD1UB)
+		}
+	})
+
+	t.Run("non-zero single-task excess and scaled demand views", func(t *testing.T) {
+		// Task 0 has MP [0, 2) with Demand = 2*d0 in [2, 12], cap = 5.
+		// No other task overlaps, so effOther == 0 -> Demand <= 5 -> d0 <= 2.
+		// Task 1 is fixed [5, 7) dem 2, Task 2 is fixed [5, 7) with negated demand view 10 - d2 in [1, 10], cap = 5.
+		// So 10 - d2 <= 3 -> d2 >= 7.
+		s := engine.NewSolver()
+		d0 := s.NewIntVar(1, 6)
+		d2Raw := s.NewIntVar(0, 9) // 10 - d2Raw in [1, 10]
+		prop := NewTimeTableGHS([]Task{
+			{Start: s.NewIntVar(0, 0), Duration: 2, Demand: d0.ScaleBy(2)},
+			{Start: s.NewIntVar(5, 5), Duration: 2, Demand: engine.ConstVar(2)},
+			{Start: s.NewIntVar(5, 5), Duration: 2, Demand: d2Raw.Negate().OffsetBy(10)},
+		}, engine.ConstVar(5))
+		attachTimeTableVerifier(t, prop)
+
+		var gotD0UB, gotD2RawLB int32 = -1, -1
+		driver := &benchDriverProp{inner: prop}
+		driver.fn = func(ctx *engine.PropagationContext) bool {
+			if !prop.Propagate(ctx) {
+				return false
+			}
+			gotD0UB = ctx.UpperBound(d0)
+			gotD2RawLB = ctx.LowerBound(d2Raw)
+			return true
+		}
+		if err := s.AddPropagator(driver); err != nil {
+			t.Fatal(err)
+		}
+		if gotD0UB != 2 || gotD2RawLB != 7 {
+			t.Fatalf("got d0 UB=%d d2Raw LB=%d, want (2, 7)", gotD0UB, gotD2RawLB)
+		}
+	})
+
+	t.Run("incremental delta path triggers demand UB filtering", func(t *testing.T) {
+		s := engine.NewSolver()
+		s0 := s.NewIntVar(0, 4) // no MP at root (dur 2)
+		s1 := s.NewIntVar(2, 2) // MP [2, 4), demand in [1, 10]
+		d1 := s.NewIntVar(1, 10)
+		prop := NewTimeTableGHS([]Task{
+			{Start: s0, Duration: 2, Demand: engine.ConstVar(4)},
+			{Start: s1, Duration: 2, Demand: d1},
+		}, engine.ConstVar(6))
+		attachTimeTableVerifier(t, prop)
+		if err := s.AddPropagator(prop); err != nil {
+			t.Fatal(err)
+		}
+		// Pushing s0 to 2 creates a 1-MP incremental delta requiring d1 <= 2.
+		if st, _ := s.SolveWithAssumptions([]engine.Predicate{s0.EQ(2), d1.GE(3)}); st != engine.Unsatisfiable {
+			t.Fatalf("expected Unsatisfiable with s0==2 and d1>=3, got %v", st)
+		}
+		if st, _ := s.SolveWithAssumptions([]engine.Predicate{s0.EQ(2), d1.EQ(2)}); st != engine.Satisfiable {
+			t.Fatalf("expected Satisfiable with s0==2 and d1==2, got %v", st)
+		}
+	})
+}

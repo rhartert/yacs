@@ -50,6 +50,8 @@ type undoDelta struct {
 //     explained over [lo, hi) = [min(r.end-1, est+dur_i-1), r.end) where every
 //     covering task j occupies all of [lo, hi) (and symmetrically right-to-left
 //     posting [start_i <= r.start-dur_i] explained over [r.start, max(r.start, lst)+1)).
+//   - With variable demands, mandatory tasks also tighten [demand_i <= ubCap - effOther]
+//     explained without demand_i's lower bound.
 type TimeTableGHS struct {
 	tasks    []Task
 	capacity engine.IntVar
@@ -221,6 +223,9 @@ func (p *TimeTableGHS) Init(ctx *engine.InitContext) error {
 	}
 	for i, t := range p.tasks {
 		ctx.WatchBounds(t.Start)
+		// WatchLowerBound suffices for variable demand UB filtering because a
+		// pure upper-bound decrease cannot violate effOther + ubDem <= ubCap if
+		// it did not already violate it when effOther or ubCap last tightened.
 		ctx.WatchLowerBound(t.Demand)
 		if !t.Start.IsConst() && seenStarts != nil {
 			if _, dup := seenStarts[t.Start.ID]; dup {
@@ -383,21 +388,29 @@ func (p *TimeTableGHS) Propagate(ctx *engine.PropagationContext) bool {
 		}
 	}
 
+	ownChanged := false
+	if !p.constDemands {
+		if !p.filterMandatoryDemands(ctx, maxHeight, ubCap, &ownChanged) {
+			return false
+		}
+	}
+
 	if maxHeight+maxUnfixedDem <= ubCap {
-		if !p.hasSharedStarts {
+		if !p.hasSharedStarts && !ownChanged {
 			p.lastTrailLen = ctx.TrailLen()
+		} else {
+			p.lastTrailLen = -1
 		}
 		return true
 	}
 
-	ownMPChanged := false
-	if !p.filterLowerBounds(ctx, maxHeight, ubCap, &ownMPChanged) {
+	if !p.filterLowerBounds(ctx, maxHeight, ubCap, &ownChanged) {
 		return false
 	}
-	if !p.filterUpperBounds(ctx, maxHeight, ubCap, &ownMPChanged) {
+	if !p.filterUpperBounds(ctx, maxHeight, ubCap, &ownChanged) {
 		return false
 	}
-	if !p.hasSharedStarts && !ownMPChanged {
+	if !p.hasSharedStarts && !ownChanged {
 		p.lastTrailLen = ctx.TrailLen()
 	} else {
 		p.lastTrailLen = -1
@@ -702,21 +715,29 @@ func (p *TimeTableGHS) applyForwardDeltasAndPropagate(ctx *engine.PropagationCon
 		}
 	}
 
+	ownChanged := false
+	if !p.constDemands {
+		if !p.filterMandatoryDemands(ctx, maxHeight, ubCap, &ownChanged) {
+			return false
+		}
+	}
+
 	if maxHeight+p.cachedMaxUnfixedDem <= ubCap {
-		if !p.hasSharedStarts {
+		if !p.hasSharedStarts && !ownChanged {
 			p.lastTrailLen = ctx.TrailLen()
+		} else {
+			p.lastTrailLen = -1
 		}
 		return true
 	}
 
-	ownMPChanged := false
-	if !p.filterLowerBounds(ctx, maxHeight, ubCap, &ownMPChanged) {
+	if !p.filterLowerBounds(ctx, maxHeight, ubCap, &ownChanged) {
 		return false
 	}
-	if !p.filterUpperBounds(ctx, maxHeight, ubCap, &ownMPChanged) {
+	if !p.filterUpperBounds(ctx, maxHeight, ubCap, &ownChanged) {
 		return false
 	}
-	if !p.hasSharedStarts && !ownMPChanged {
+	if !p.hasSharedStarts && !ownChanged {
 		p.lastTrailLen = ctx.TrailLen()
 	} else {
 		p.lastTrailLen = -1
@@ -880,37 +901,47 @@ func (p *TimeTableGHS) propagateWithCachedProfile(ctx *engine.PropagationContext
 		p.bumpProfileEpoch()
 	}
 
+	ownChanged := false
+	if !p.constDemands {
+		if !p.filterMandatoryDemands(ctx, maxHeight, ubCap, &ownChanged) {
+			return false
+		}
+	}
+
 	if maxHeight+p.cachedMaxUnfixedDem <= ubCap {
-		if !p.hasSharedStarts {
+		if !p.hasSharedStarts && !ownChanged {
 			p.lastTrailLen = ctx.TrailLen()
+		} else {
+			p.lastTrailLen = -1
 		}
 		return true
 	}
 
-	ownMPChanged := false
 	if capTightened {
-		if !p.filterLowerBounds(ctx, maxHeight, ubCap, &ownMPChanged) {
+		if !p.filterLowerBounds(ctx, maxHeight, ubCap, &ownChanged) {
 			return false
 		}
-		if !p.filterUpperBounds(ctx, maxHeight, ubCap, &ownMPChanged) {
+		if !p.filterUpperBounds(ctx, maxHeight, ubCap, &ownChanged) {
 			return false
 		}
 	} else {
 		if len(p.dirtyLB) == 0 && len(p.dirtyUB) == 0 {
-			if !p.hasSharedStarts {
+			if !p.hasSharedStarts && !ownChanged {
 				p.lastTrailLen = ctx.TrailLen()
+			} else {
+				p.lastTrailLen = -1
 			}
 			return true
 		}
-		if !p.filterDirtyLowerBounds(ctx, maxHeight, ubCap, &ownMPChanged) {
+		if !p.filterDirtyLowerBounds(ctx, maxHeight, ubCap, &ownChanged) {
 			return false
 		}
-		if !p.filterDirtyUpperBounds(ctx, maxHeight, ubCap, &ownMPChanged) {
+		if !p.filterDirtyUpperBounds(ctx, maxHeight, ubCap, &ownChanged) {
 			return false
 		}
 	}
 
-	if !p.hasSharedStarts && !ownMPChanged {
+	if !p.hasSharedStarts && !ownChanged {
 		p.lastTrailLen = ctx.TrailLen()
 	} else {
 		p.lastTrailLen = -1
@@ -1556,6 +1587,88 @@ func (p *TimeTableGHS) filterTaskUBFrom(
 		p.lst[i] = lst
 	}
 	return true
+}
+
+// filterMandatoryDemands tightens demand upper bounds for tasks that already
+// have a mandatory part whenever the remaining profile height plus ub(demand_i)
+// exceeds ubCap.
+func (p *TimeTableGHS) filterMandatoryDemands(
+	ctx *engine.PropagationContext,
+	maxHeight, ubCap int64,
+	ownChanged *bool,
+) bool {
+	prof := p.profile
+	endIdx := len(prof) - 2
+	for _, i := range p.mpTasks {
+		task := p.tasks[i]
+		if task.Demand.IsConst() {
+			continue
+		}
+		lbDem := p.profDem[i]
+		ubDem := int64(ctx.UpperBound(task.Demand))
+		if ubDem <= lbDem || maxHeight-lbDem+ubDem <= ubCap {
+			continue
+		}
+		mpStart := p.profLst[i]
+		mpEnd := p.profEct[i]
+		k := firstSegEndingAfter(prof, mpStart)
+		for j := k; j < endIdx; j++ {
+			rStart := prof[j].start
+			if rStart >= mpEnd {
+				break
+			}
+			rHeight := prof[j].height
+			if rHeight == 0 {
+				continue
+			}
+			// Exact because p.profile splits at every mandatory-part boundary.
+			effOther := rHeight - lbDem
+			if effOther+ubDem <= ubCap {
+				continue
+			}
+			newMax := ubCap - effOther
+			t := max(mpStart, rStart)
+			reason := p.buildMandatoryDemandReason(i, j, rStart, t, effOther, ubCap)
+			if !p.post(ctx, varLE64(task.Demand, newMax), reason) {
+				return false
+			}
+			*ownChanged = true
+			ubDem = int64(ctx.UpperBound(task.Demand))
+			if ubDem <= lbDem || maxHeight-lbDem+ubDem <= ubCap {
+				break
+			}
+		}
+	}
+	return true
+}
+
+// buildMandatoryDemandReason explains [demand_i <= ubCap - effOther] at time t
+// using lifted capacity, task i's lifted window covering t (omitting demand_i's
+// lower bound so the explanation stays valid across demand relaxations), and a
+// minimal covering subset of other tasks at t summing to at least effOther.
+func (p *TimeTableGHS) buildMandatoryDemandReason(taskIdx, segIdx int, segStart, t, effOther, ubCap int64) []engine.Predicate {
+	var cover []int
+	var sumOther int64
+	if effOther > 0 {
+		cover, sumOther = p.collectCoveringSubsetCached(taskIdx, segIdx, segStart, effOther-1)
+	}
+	slack := sumOther - effOther
+
+	buf := p.reasonBuf[:0]
+	buf, slack = p.appendLiftedCapacity(buf, ubCap, slack)
+	if effOther > 0 {
+		task := p.tasks[taskIdx]
+		if t < p.initStartUB[taskIdx] {
+			buf = append(buf, varLE64(task.Start, t))
+		}
+		liftedStart := t - int64(task.Duration) + 1
+		if liftedStart > p.initStartLB[taskIdx] {
+			buf = append(buf, varGE64(task.Start, liftedStart))
+		}
+		buf = p.appendCoveringTasks(buf, cover, t, t+1, slack)
+	}
+	p.reasonBuf = buf
+	return buf
 }
 
 // buildOverloadReason builds a minimal pointwise conflict explanation at time t

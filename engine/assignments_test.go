@@ -675,3 +675,158 @@ func TestAssignmentsRandomizedInvariants(t *testing.T) {
 		}
 	}
 }
+
+func TestAssignmentsUpdateInfoExhaustiveStacks(t *testing.T) {
+	// Verify GE and LE UpdateInfo across every update stack length 0..40,
+	// including init bounds, out-of-range false queries, exact thresholds,
+	// interior lifted values, and extreme int32 domain values (testing sign-diff
+	// overflow safety in the branchless binary search).
+	a := NewAssignments()
+	const loInit int32 = math.MinInt32 + 10
+	const hiInit int32 = math.MaxInt32 - 10
+	x := a.NewDomain(0, 200)
+	ext := a.NewDomain(loInit, hiInit)
+
+	refGE := func(ups []boundUpdate, initLB, v int32) (int32, int32, bool) {
+		if v <= initLB {
+			return 0, -1, true
+		}
+		for _, u := range ups {
+			if u.val >= v {
+				return u.level, u.trailPos, true
+			}
+		}
+		return 0, 0, false
+	}
+	refLE := func(ups []boundUpdate, initUB, v int32) (int32, int32, bool) {
+		if v >= initUB {
+			return 0, -1, true
+		}
+		for _, u := range ups {
+			if u.val <= v {
+				return u.level, u.trailPos, true
+			}
+		}
+		return 0, 0, false
+	}
+
+	for n := 0; n <= 40; n++ {
+		if n > 0 {
+			a.NewDecisionLevel()
+			if ok, _ := a.PostDecision(PredLowerBound(x, int32(n*3))); !ok {
+				t.Fatalf("step %d: Post GE failed", n)
+			}
+			if ok, _ := a.Post(PredUpperBound(x, int32(200-n*2)), NoReason); !ok {
+				t.Fatalf("step %d: Post LE failed", n)
+			}
+		}
+		lbUps := a.lbUpdates[x]
+		ubUps := a.ubUpdates[x]
+		for v := int32(-2); v <= 202; v++ {
+			gotDL, gotPos, gotOK := a.UpdateInfo(PredLowerBound(x, v))
+			wantDL, wantPos, wantOK := refGE(lbUps, 0, v)
+			if gotDL != wantDL || gotPos != wantPos || gotOK != wantOK {
+				t.Fatalf("n=%d GE(%d) = (%d,%d,%v), want (%d,%d,%v)", n, v, gotDL, gotPos, gotOK, wantDL, wantPos, wantOK)
+			}
+			gotDL, gotPos, gotOK = a.UpdateInfo(PredUpperBound(x, v))
+			wantDL, wantPos, wantOK = refLE(ubUps, 200, v)
+			if gotDL != wantDL || gotPos != wantPos || gotOK != wantOK {
+				t.Fatalf("n=%d LE(%d) = (%d,%d,%v), want (%d,%d,%v)", n, v, gotDL, gotPos, gotOK, wantDL, wantPos, wantOK)
+			}
+		}
+	}
+
+	// Overflow check for branchless int64 subtraction across full int32 span.
+	for i := int32(1); i <= 20; i++ {
+		a.NewDecisionLevel()
+		lb := loInit + i*100_000_000
+		ub := hiInit - i*100_000_000
+		if ok, _ := a.PostDecision(PredLowerBound(ext, lb)); !ok {
+			t.Fatalf("ext step %d GE failed", i)
+		}
+		if ok, _ := a.Post(PredUpperBound(ext, ub), NoReason); !ok {
+			t.Fatalf("ext step %d LE failed", i)
+		}
+	}
+	extLBUps := a.lbUpdates[ext]
+	extUBUps := a.ubUpdates[ext]
+	for _, v := range []int32{loInit, loInit + 1, -1_000_000_000, -1, 0, 1, 1_000_000_000, hiInit - 1, hiInit} {
+		gotDL, gotPos, gotOK := a.UpdateInfo(PredLowerBound(ext, v))
+		wantDL, wantPos, wantOK := refGE(extLBUps, loInit, v)
+		if gotDL != wantDL || gotPos != wantPos || gotOK != wantOK {
+			t.Fatalf("ext GE(%d) = (%d,%d,%v), want (%d,%d,%v)", v, gotDL, gotPos, gotOK, wantDL, wantPos, wantOK)
+		}
+		gotDL, gotPos, gotOK = a.UpdateInfo(PredUpperBound(ext, v))
+		wantDL, wantPos, wantOK = refLE(extUBUps, hiInit, v)
+		if gotDL != wantDL || gotPos != wantPos || gotOK != wantOK {
+			t.Fatalf("ext LE(%d) = (%d,%d,%v), want (%d,%d,%v)", v, gotDL, gotPos, gotOK, wantDL, wantPos, wantOK)
+		}
+	}
+}
+
+func TestAssignmentsUnitAndOffsetAffineViews(t *testing.T) {
+	a := NewAssignments()
+	x := a.NewDomain(-5, 10)
+	id := NewIntVar(x)
+	off := NewIntVar(x).OffsetBy(-3)
+	neg := NewIntVar(x).Negate().OffsetBy(4)
+	c := ConstVar(9)
+
+	if a.VarLowerBound(id) != -5 || a.VarUpperBound(id) != 10 || a.VarInitLowerBound(id) != -5 || a.VarInitUpperBound(id) != 10 {
+		t.Fatalf("identity bounds mismatch")
+	}
+	if a.VarLowerBound(off) != -8 || a.VarUpperBound(off) != 7 || a.VarInitLowerBound(off) != -8 || a.VarInitUpperBound(off) != 7 {
+		t.Fatalf("offset bounds mismatch")
+	}
+	if a.VarLowerBound(neg) != -6 || a.VarUpperBound(neg) != 9 || a.VarInitLowerBound(neg) != -6 || a.VarInitUpperBound(neg) != 9 {
+		t.Fatalf("negated offset bounds mismatch")
+	}
+	if a.VarLowerBound(c) != 9 || a.VarUpperBound(c) != 9 || a.VarInitLowerBound(c) != 9 || a.VarInitUpperBound(c) != 9 {
+		t.Fatalf("const bounds mismatch")
+	}
+	if ok, _ := a.Post(PredEqual(x, 2), NoReason); !ok {
+		t.Fatal("Post EQ failed")
+	}
+	if a.VarValue(id) != 2 || a.VarValue(off) != -1 || a.VarValue(neg) != 2 || a.VarValue(c) != 9 {
+		t.Fatalf("VarValue mismatch: id=%d off=%d neg=%d c=%d", a.VarValue(id), a.VarValue(off), a.VarValue(neg), a.VarValue(c))
+	}
+}
+
+func BenchmarkAssignmentsUpdateInfo(b *testing.B) {
+	for _, stackLen := range []int{1, 4, 8, 16, 24, 32, 64, 128} {
+		a := NewAssignments()
+		x := a.NewDomain(0, int32(stackLen*4+10))
+		for i := 1; i <= stackLen; i++ {
+			a.NewDecisionLevel()
+			_, _ = a.PostDecision(PredLowerBound(x, int32(i*3)))
+		}
+		rng := rand.New(rand.NewSource(7))
+		queries := make([]Predicate, 1024)
+		for i := range queries {
+			v := int32(rng.Intn(stackLen*3 + 1))
+			queries[i] = PredLowerBound(x, v)
+		}
+		b.Run("len="+itoaBench(stackLen), func(b *testing.B) {
+			var sink int32
+			for i := 0; i < b.N; i++ {
+				dl, pos, _ := a.UpdateInfo(queries[i&1023])
+				sink += dl + pos
+			}
+			_ = sink
+		})
+	}
+}
+
+func itoaBench(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [12]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}

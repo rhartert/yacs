@@ -439,7 +439,7 @@ func (r *ResolutionResolver) expandReason(
 		if ng := &nogoods.nogoods[ngID]; ng.learned {
 			nogoods.bumpNogood(ng)
 			if ng.lbd > 2 {
-				if newLBD := r.computeNogoodLBD(a, ng.preds); newLBD < ng.lbd {
+				if newLBD := r.computeNogoodLBD(a, nogoods.predsOf(ng)); newLBD < ng.lbd {
 					nogoods.updateLBD(ngID, newLBD)
 				}
 			}

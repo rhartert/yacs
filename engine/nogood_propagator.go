@@ -23,10 +23,14 @@ import (
 //     whenever either side of the range becomes active.
 type NogoodPropagator struct {
 	nogoods   []nogood
+	predArena []Predicate
+	arenaLive int
+
 	permanent []uint32
 	cores     []uint32
 	locals    []uint32
-	watches   [][]nogoodWatch
+
+	watches []watchList
 
 	activityInc   float64
 	activityDecay float64
@@ -42,12 +46,14 @@ type NogoodPropagator struct {
 	exclValsBuf   []int32
 	reasonBuf     []Predicate
 	conflictBuf   []Predicate
+	cleanBuf      []Predicate
 	lockedSet     ResetSet
 }
 
 type nogood struct {
-	preds       []Predicate
 	activity    float64
+	predOff     uint32
+	predLen     uint32
 	lbd         uint32
 	watchCursor uint32 // circular scan cursor in preds[2:] for watch replacement
 	learned     bool
@@ -56,9 +62,11 @@ type nogood struct {
 	deleted     bool
 }
 
-type nogoodWatch struct {
-	ngID  uint32
-	guard Predicate // inline blocking literal; skips nogood lookup when already false
+// watchList stores blocking guards separately from nogood IDs so the hot scan
+// loop packs 8 guards per 64B cache line without {uint32, uint64} struct padding.
+type watchList struct {
+	guards []Predicate
+	ngIDs  []uint32
 }
 
 // NewNogoodPropagator creates an empty NogoodPropagator with the given
@@ -77,7 +85,12 @@ func NewNogoodPropagator(decay float64) *NogoodPropagator {
 		exclValsBuf:   make([]int32, 0, 16),
 		reasonBuf:     make([]Predicate, 0, 32),
 		conflictBuf:   make([]Predicate, 0, 32),
+		cleanBuf:      make([]Predicate, 0, 32),
 	}
+}
+
+func (np *NogoodPropagator) predsOf(ng *nogood) []Predicate {
+	return np.predArena[ng.predOff : ng.predOff+ng.predLen]
 }
 
 // AddPermanent adds a permanent nogood (preds[0] ∧ ... ∧ preds[k-1] → ⊥).
@@ -97,32 +110,33 @@ func (np *NogoodPropagator) AddPermanent(a *Assignments, preds []Predicate) bool
 		return ok
 	}
 
+	off, n := np.allocPreds(clean)
 	ngID := uint32(len(np.nogoods))
-	np.nogoods = append(np.nogoods, nogood{preds: clean, watchCursor: 2})
-	ng := &np.nogoods[ngID]
+	np.nogoods = append(np.nogoods, nogood{predOff: off, predLen: n, watchCursor: 2})
+	owned := np.predsOf(&np.nogoods[ngID])
 
-	if allSameDomain(clean) {
+	if allSameDomain(owned) {
 		conflict, ok := np.propagateSingleVar(a, ngID)
 		if !ok {
-			ng.deleted = true
 			np.conflictBuf = append(np.conflictBuf[:0], conflict...)
+			np.discardNewNogood(ngID)
 			return false
 		}
 		if !np.finalizeInitialWatches(a, ngID) {
-			ng.deleted = true
+			np.discardNewNogood(ngID)
 			return false
 		}
-		if a.DecisionLevel() == 0 && hasFalsePredicate(a, clean) {
-			ng.deleted = true
+		if a.DecisionLevel() == 0 && hasFalsePredicate(a, owned) {
+			np.discardNewNogood(ngID)
 			return true
 		}
 	} else {
-		placeDistinctVarWatch(clean)
+		placeDistinctVarWatch(owned)
 	}
 
 	np.permanent = append(np.permanent, ngID)
-	np.addWatch(a, clean[0], ngID, clean[1])
-	np.addWatch(a, clean[1], ngID, clean[0])
+	np.addWatch(a, owned[0], ngID, owned[1])
+	np.addWatch(a, owned[1], ngID, owned[0])
 	return true
 }
 
@@ -144,25 +158,25 @@ func (np *NogoodPropagator) AddLearned(a *Assignments, preds []Predicate, lbd ui
 		return 0, true
 	}
 
-	owned := make([]Predicate, len(preds))
-	copy(owned, preds)
-	placeLearnedWatches(a, owned)
-
+	off, n := np.allocPreds(preds)
 	ngID := uint32(len(np.nogoods))
 	np.nogoods = append(np.nogoods, nogood{
-		preds:       owned,
+		predOff:     off,
+		predLen:     n,
 		lbd:         lbd,
 		watchCursor: 2,
 		learned:     true,
 	})
 	ng := &np.nogoods[ngID]
+	owned := np.predsOf(ng)
+	placeLearnedWatches(a, owned)
 
 	if !np.propagateNewLearned(a, ngID) {
-		ng.deleted = true
+		np.discardNewNogood(ngID)
 		return ngID, false
 	}
 	if a.DecisionLevel() == 0 && hasFalsePredicate(a, owned) {
-		ng.deleted = true
+		np.discardNewNogood(ngID)
 		return ngID, true
 	}
 
@@ -205,14 +219,16 @@ func (np *NogoodPropagator) Propagate(a *Assignments) ([]Predicate, bool) {
 // ResolveReason expands a zero-copy NogoodReason reference by appending every
 // predicate of the referenced nogood except the propagated index to dst.
 func (np *NogoodPropagator) ResolveReason(ref ReasonRef, dst []Predicate) []Predicate {
-	ng := &np.nogoods[ref.NogoodID()]
+	preds := np.predsOf(&np.nogoods[ref.NogoodID()])
 	skip := int(ref.PropagatedIdx())
-	for i, p := range ng.preds {
-		if i != skip {
-			dst = append(dst, p)
-		}
+	if skip == 0 && len(preds) > 0 {
+		return append(dst, preds[1:]...)
 	}
-	return dst
+	if uint(skip) >= uint(len(preds)) {
+		return append(dst, preds...)
+	}
+	dst = append(dst, preds[:skip]...)
+	return append(dst, preds[skip+1:]...)
 }
 
 // ReduceDB promotes low-LBD local nogoods (LBD <= 5) into cores, locks all
@@ -239,6 +255,7 @@ func (np *NogoodPropagator) ReduceDB(a *Assignments) {
 	}
 	np.locals = keptLocals
 	if len(np.locals) == 0 {
+		np.maybeCompactPredArena()
 		return
 	}
 
@@ -274,7 +291,7 @@ func (np *NogoodPropagator) ReduceDB(a *Assignments) {
 		canDelete := deleted < target &&
 			!np.lockedSet.Contains(int(ngID)) &&
 			ng.lbd > 2 &&
-			len(ng.preds) > 2
+			ng.predLen > 2
 		if canDelete {
 			np.markDeleted(ngID)
 			deleted++
@@ -287,6 +304,7 @@ func (np *NogoodPropagator) ReduceDB(a *Assignments) {
 	if deleted > 0 {
 		np.purgeDeletedWatches()
 	}
+	np.maybeCompactPredArena()
 }
 
 // SimplifyAtRoot removes root-satisfied nogoods, compacts away root-true
@@ -303,6 +321,7 @@ func (np *NogoodPropagator) SimplifyAtRoot(a *Assignments) {
 	if delPerm || delCore || delLocal {
 		np.purgeDeletedWatches()
 	}
+	np.maybeCompactPredArena()
 }
 
 // DecayActivities scales the nogood activity increment by 1/decay.
@@ -348,62 +367,88 @@ const (
 	smallInteriorRangeLimit  int64   = 64
 	activityRescaleThreshold float64 = 1e100
 	activityRescaleFactor    float64 = 1e-100
+
+	minPredArenaCompact = 8192
 )
 
 // propagateWatchList processes all nogoods watching triggered predicate pid.
 func (np *NogoodPropagator) propagateWatchList(a *Assignments, pid PredicateID) ([]Predicate, bool) {
+	guards := np.watches[pid].guards
+	ngIDs := np.watches[pid].ngIDs
+	n := len(guards)
+	if n == 0 {
+		return nil, true
+	}
 	triggeredPred := a.Tracker().PredicateOf(pid)
-	ws := np.watches[pid]
+	_ = ngIDs[n-1]
 	keep := 0
 
-	for i := 0; i < len(ws); i++ {
-		w := ws[i]
-		if a.IsFalse(w.guard) {
+	for i := 0; i < n; i++ {
+		guard := guards[i]
+		if a.IsFalse(guard) {
 			if keep != i {
-				ws[keep] = w
+				guards[keep] = guard
+				ngIDs[keep] = ngIDs[i]
 			}
 			keep++
 			continue
 		}
 
-		ng := &np.nogoods[w.ngID]
+		ngID := ngIDs[i]
+		ng := &np.nogoods[ngID]
 		if ng.deleted {
 			continue
 		}
 
-		preds := ng.preds
-		if preds[0] == triggeredPred {
-			preds[0], preds[1] = preds[1], preds[0]
-		} else if preds[1] != triggeredPred {
+		preds := np.predsOf(ng)
+		_ = preds[1]
+		p0, p1 := preds[0], preds[1]
+		switch triggeredPred {
+		case p0:
+			// Skip swapping preds[0]/preds[1] when the other watch already satisfies the nogood.
+			if p1 != guard && a.IsFalse(p1) {
+				guards[keep] = p1
+				ngIDs[keep] = ngID
+				keep++
+				continue
+			}
+			preds[0], preds[1] = p1, p0
+		case p1:
+			if p0 != guard && a.IsFalse(p0) {
+				guards[keep] = p0
+				ngIDs[keep] = ngID
+				keep++
+				continue
+			}
+		default:
 			continue
 		}
 
-		if a.IsFalse(preds[0]) {
-			ws[keep] = nogoodWatch{ngID: w.ngID, guard: preds[0]}
-			keep++
-			continue
-		}
-
-		repl, found, hasOtherOnX := np.findWatchReplacement(a, ng)
+		repl, found, hasOtherOnX := np.findWatchReplacement(a, ng, preds)
 		if found {
 			preds[1], preds[repl] = preds[repl], preds[1]
-			np.addWatch(a, preds[1], w.ngID, preds[0])
+			np.addWatch(a, preds[1], ngID, preds[0])
 			continue
 		}
 
-		moved, conflict, ok := np.propagateActiveNogood(a, w.ngID, hasOtherOnX)
+		moved, conflict, ok := np.propagateActiveNogood(a, ngID, hasOtherOnX)
 		if !ok {
-			copy(ws[keep:], ws[i:])
-			np.watches[pid] = ws[:keep+len(ws)-i]
+			rem := n - i
+			copy(guards[keep:], guards[i:])
+			copy(ngIDs[keep:], ngIDs[i:])
+			np.watches[pid].guards = guards[:keep+rem]
+			np.watches[pid].ngIDs = ngIDs[:keep+rem]
 			return conflict, false
 		}
 		if !moved {
-			ws[keep] = nogoodWatch{ngID: w.ngID, guard: preds[0]}
+			guards[keep] = np.predsOf(&np.nogoods[ngID])[0]
+			ngIDs[keep] = ngID
 			keep++
 		}
 	}
 
-	np.watches[pid] = ws[:keep]
+	np.watches[pid].guards = guards[:keep]
+	np.watches[pid].ngIDs = ngIDs[:keep]
 	return nil, true
 }
 
@@ -411,8 +456,7 @@ func (np *NogoodPropagator) propagateWatchList(a *Assignments, pid PredicateID) 
 // false predicate or an unknown predicate on a domain distinct from
 // preds[0].Domain(). If none is found, hasOtherOnX reports whether any
 // preds[2:] shares preds[0].Domain().
-func (np *NogoodPropagator) findWatchReplacement(a *Assignments, ng *nogood) (idx int, found bool, hasOtherOnX bool) {
-	preds := ng.preds
+func (np *NogoodPropagator) findWatchReplacement(a *Assignments, ng *nogood, preds []Predicate) (idx int, found bool, hasOtherOnX bool) {
 	n := len(preds)
 	if n <= 2 {
 		return 0, false, false
@@ -424,22 +468,32 @@ func (np *NogoodPropagator) findWatchReplacement(a *Assignments, ng *nogood) (id
 		start = 2
 	}
 
-	span := n - 2
-	for k := 0; k < span; k++ {
-		j := start + k
-		if j >= n {
-			j -= span
-		}
-		ev := a.Eval(preds[j])
-		if ev == TruthFalse {
-			ng.watchCursor = uint32(j)
-			return j, true, false
-		}
-		if preds[j].Domain() == x {
+	for j := start; j < n; j++ {
+		p := preds[j]
+		if p.Domain() == x {
+			if a.IsFalse(p) {
+				ng.watchCursor = uint32(j)
+				return j, true, false
+			}
 			hasOtherOnX = true
 			continue
 		}
-		if ev == TruthUnknown {
+		if !a.IsTrue(p) {
+			ng.watchCursor = uint32(j)
+			return j, true, false
+		}
+	}
+	for j := 2; j < start; j++ {
+		p := preds[j]
+		if p.Domain() == x {
+			if a.IsFalse(p) {
+				ng.watchCursor = uint32(j)
+				return j, true, false
+			}
+			hasOtherOnX = true
+			continue
+		}
+		if !a.IsTrue(p) {
 			ng.watchCursor = uint32(j)
 			return j, true, false
 		}
@@ -456,7 +510,7 @@ func (np *NogoodPropagator) propagateActiveNogood(
 	hasOtherOnX bool,
 ) (moved bool, conflict []Predicate, ok bool) {
 	ng := &np.nogoods[ngID]
-	preds := ng.preds
+	preds := np.predsOf(ng)
 	x := preds[0].Domain()
 
 	// Fast path: preds[0] is the only predicate on x; all preds[1:] are true.
@@ -479,12 +533,12 @@ func (np *NogoodPropagator) propagateActiveNogood(
 	return np.restoreWatchesAfterExtended(a, ngID)
 }
 
-// propagateSingleVar partitions ng.preds into S_x (predicates on x = preds[0].Domain())
+// propagateSingleVar partitions ng's predicates into S_x (predicates on x = preds[0].Domain())
 // and S_other (all other variables, assumed currently true), summarizes the
 // forbidden domain subset of x, and enforces Extended Nogood Propagation.
 func (np *NogoodPropagator) propagateSingleVar(a *Assignments, ngID uint32) ([]Predicate, bool) {
 	ng := &np.nogoods[ngID]
-	preds := ng.preds
+	preds := np.predsOf(ng)
 	x := preds[0].Domain()
 
 	np.varPredsBuf = np.varPredsBuf[:0]
@@ -663,7 +717,7 @@ func (np *NogoodPropagator) restoreWatchesAfterExtended(
 	ngID uint32,
 ) (moved bool, conflict []Predicate, ok bool) {
 	ng := &np.nogoods[ngID]
-	preds := ng.preds
+	preds := np.predsOf(ng)
 
 	// If any non-watched predicate became false, move preds[1]'s watch there.
 	for j := 2; j < len(preds); j++ {
@@ -681,7 +735,7 @@ func (np *NogoodPropagator) restoreWatchesAfterExtended(
 	// unknown predicates in preds[2:] to keep two unknown watches active.
 	u1, u2 := -1, -1
 	for j := 2; j < len(preds); j++ {
-		if a.IsUnknown(preds[j]) {
+		if !a.IsTrue(preds[j]) {
 			if u1 == -1 {
 				u1 = j
 			} else {
@@ -691,7 +745,7 @@ func (np *NogoodPropagator) restoreWatchesAfterExtended(
 		}
 	}
 
-	if a.IsUnknown(preds[0]) {
+	if !a.IsTrue(preds[0]) {
 		if u1 != -1 {
 			preds[1], preds[u1] = preds[u1], preds[1]
 			np.addWatch(a, preds[1], ngID, preds[0])
@@ -734,7 +788,7 @@ func (np *NogoodPropagator) restoreWatchesAfterExtended(
 // two-watch invariant upon return.
 func (np *NogoodPropagator) propagateNewLearned(a *Assignments, ngID uint32) bool {
 	ng := &np.nogoods[ngID]
-	preds := ng.preds
+	preds := np.predsOf(ng)
 	x := preds[0].Domain()
 
 	hasOtherOnX := false
@@ -750,7 +804,7 @@ func (np *NogoodPropagator) propagateNewLearned(a *Assignments, ngID uint32) boo
 			np.conflictBuf = append(np.conflictBuf[:0], preds...)
 			return false
 		}
-		if a.IsUnknown(preds[0]) {
+		if !a.IsFalse(preds[0]) {
 			_, ok := np.postUnitNogood(a, ngID)
 			return ok
 		}
@@ -767,7 +821,7 @@ func (np *NogoodPropagator) propagateNewLearned(a *Assignments, ngID uint32) boo
 // watches are installed for a multi-predicate single-var or CPIP nogood.
 func (np *NogoodPropagator) finalizeInitialWatches(a *Assignments, ngID uint32) bool {
 	ng := &np.nogoods[ngID]
-	preds := ng.preds
+	preds := np.predsOf(ng)
 
 	if a.IsFalse(preds[0]) || a.IsFalse(preds[1]) {
 		return true
@@ -782,7 +836,7 @@ func (np *NogoodPropagator) finalizeInitialWatches(a *Assignments, ngID uint32) 
 	// Ensure neither watched slot sits on a true predicate if unknowns exist in preds[2:].
 	if a.IsTrue(preds[1]) {
 		for j := 2; j < len(preds); j++ {
-			if a.IsUnknown(preds[j]) {
+			if !a.IsTrue(preds[j]) {
 				preds[1], preds[j] = preds[j], preds[1]
 				break
 			}
@@ -790,15 +844,15 @@ func (np *NogoodPropagator) finalizeInitialWatches(a *Assignments, ngID uint32) 
 	}
 	if a.IsTrue(preds[0]) {
 		for j := 2; j < len(preds); j++ {
-			if a.IsUnknown(preds[j]) {
+			if !a.IsTrue(preds[j]) {
 				preds[0], preds[j] = preds[j], preds[0]
 				break
 			}
 		}
 	}
 
-	p0Unknown := a.IsUnknown(preds[0])
-	p1Unknown := a.IsUnknown(preds[1])
+	p0Unknown := !a.IsTrue(preds[0])
+	p1Unknown := !a.IsTrue(preds[1])
 	if p0Unknown && p1Unknown {
 		return true
 	}
@@ -816,7 +870,7 @@ func (np *NogoodPropagator) finalizeInitialWatches(a *Assignments, ngID uint32) 
 
 func (np *NogoodPropagator) postUnitNogood(a *Assignments, ngID uint32) ([]Predicate, bool) {
 	ng := &np.nogoods[ngID]
-	if ok, lifted := a.Post(ng.preds[0].Not(), NogoodReason(ngID, 0)); !ok {
+	if ok, lifted := a.Post(np.predsOf(ng)[0].Not(), NogoodReason(ngID, 0)); !ok {
 		return np.buildUnitConflict(ng, 0, lifted), false
 	}
 	return nil, true
@@ -824,7 +878,7 @@ func (np *NogoodPropagator) postUnitNogood(a *Assignments, ngID uint32) ([]Predi
 
 func (np *NogoodPropagator) simplifyNewNogood(a *Assignments, preds []Predicate) ([]Predicate, bool) {
 	atRoot := a.DecisionLevel() == 0
-	clean := make([]Predicate, 0, len(preds))
+	clean := np.cleanBuf[:0]
 
 	for _, p := range preds {
 		if p == NoPredicate || p.IsTrueConst() {
@@ -856,6 +910,7 @@ func (np *NogoodPropagator) simplifyNewNogood(a *Assignments, preds []Predicate)
 			clean = append(clean, p)
 		}
 	}
+	np.cleanBuf = clean
 	return clean, false
 }
 
@@ -867,24 +922,70 @@ func (np *NogoodPropagator) simplifySliceAtRoot(a *Assignments, ids []uint32) ([
 		if ng.deleted {
 			continue
 		}
-		if hasFalsePredicate(a, ng.preds) {
+		preds := np.predsOf(ng)
+		if hasFalsePredicate(a, preds) {
 			np.markDeleted(ngID)
 			anyDeleted = true
 			continue
 		}
 		// Compact away root-true predicates in non-watched positions [2:].
+		oldLen := len(preds)
 		w := 2
-		for i := 2; i < len(ng.preds); i++ {
-			if !a.IsTrue(ng.preds[i]) {
-				ng.preds[w] = ng.preds[i]
+		for i := 2; i < oldLen; i++ {
+			if !a.IsTrue(preds[i]) {
+				preds[w] = preds[i]
 				w++
 			}
 		}
-		ng.preds = ng.preds[:w]
+		ng.predLen = uint32(w)
+		np.arenaLive -= oldLen - w
 		ng.watchCursor = 2
 		kept = append(kept, ngID)
 	}
 	return kept, anyDeleted
+}
+
+func (np *NogoodPropagator) allocPreds(src []Predicate) (off, n uint32) {
+	off = uint32(len(np.predArena))
+	np.predArena = append(np.predArena, src...)
+	np.arenaLive += len(src)
+	return off, uint32(len(src))
+}
+
+func (np *NogoodPropagator) discardNewNogood(ngID uint32) {
+	ng := &np.nogoods[ngID]
+	np.arenaLive -= int(ng.predLen)
+	np.predArena = np.predArena[:ng.predOff]
+	ng.predLen = 0
+	ng.deleted = true
+}
+
+func (np *NogoodPropagator) maybeCompactPredArena() {
+	if len(np.predArena) >= minPredArenaCompact && np.arenaLive*2 <= len(np.predArena) {
+		np.compactPredArena()
+	}
+}
+
+func (np *NogoodPropagator) compactPredArena() {
+	if np.arenaLive == 0 {
+		np.predArena = np.predArena[:0]
+		return
+	}
+	// Nogood IDs are assigned in append order, so live spans sit in strictly
+	// non-decreasing predOff order and can slide left in-place with zero allocs.
+	var pos uint32
+	for i := range np.nogoods {
+		ng := &np.nogoods[i]
+		if ng.deleted || ng.predLen == 0 {
+			continue
+		}
+		if pos != ng.predOff {
+			copy(np.predArena[pos:pos+ng.predLen], np.predArena[ng.predOff:ng.predOff+ng.predLen])
+			ng.predOff = pos
+		}
+		pos += ng.predLen
+	}
+	np.predArena = np.predArena[:pos]
 }
 
 func (np *NogoodPropagator) addWatch(a *Assignments, p Predicate, ngID uint32, guard Predicate) {
@@ -894,9 +995,11 @@ func (np *NogoodPropagator) addWatch(a *Assignments, p Predicate, ngID uint32, g
 		return
 	}
 	for len(np.watches) <= int(pid) {
-		np.watches = append(np.watches, nil)
+		np.watches = append(np.watches, watchList{})
 	}
-	np.watches[pid] = append(np.watches[pid], nogoodWatch{ngID: ngID, guard: guard})
+	wl := &np.watches[pid]
+	wl.guards = append(wl.guards, guard)
+	wl.ngIDs = append(wl.ngIDs, ngID)
 }
 
 func (np *NogoodPropagator) removeWatch(a *Assignments, p Predicate, ngID uint32) {
@@ -904,11 +1007,14 @@ func (np *NogoodPropagator) removeWatch(a *Assignments, p Predicate, ngID uint32
 	if pid == NoPredicateID || int(pid) >= len(np.watches) {
 		return
 	}
-	ws := np.watches[pid]
-	for i := range ws {
-		if ws[i].ngID == ngID {
-			ws[i] = ws[len(ws)-1]
-			np.watches[pid] = ws[:len(ws)-1]
+	wl := &np.watches[pid]
+	for i, id := range wl.ngIDs {
+		if id == ngID {
+			last := len(wl.ngIDs) - 1
+			wl.guards[i] = wl.guards[last]
+			wl.ngIDs[i] = wl.ngIDs[last]
+			wl.guards = wl.guards[:last]
+			wl.ngIDs = wl.ngIDs[:last]
 			return
 		}
 	}
@@ -919,8 +1025,9 @@ func (np *NogoodPropagator) markDeleted(ngID uint32) {
 	if ng.deleted {
 		return
 	}
+	np.arenaLive -= int(ng.predLen)
 	ng.deleted = true
-	ng.preds = nil
+	ng.predLen = 0
 	if ng.learned {
 		np.numLearned--
 		np.removedCount++
@@ -934,15 +1041,25 @@ func (np *NogoodPropagator) markDeleted(ngID uint32) {
 // purgeDeletedWatches compacts all watch lists in a single linear pass,
 // avoiding O(deleted * avgWatchLen) per-nogood removals during ReduceDB/Simplify.
 func (np *NogoodPropagator) purgeDeletedWatches() {
-	for pid, ws := range np.watches {
+	for pid := range np.watches {
+		wl := &np.watches[pid]
+		guards := wl.guards
+		ngIDs := wl.ngIDs
+		if len(ngIDs) == 0 {
+			continue
+		}
 		keep := 0
-		for _, w := range ws {
-			if !np.nogoods[w.ngID].deleted {
-				ws[keep] = w
+		for i, ngID := range ngIDs {
+			if !np.nogoods[ngID].deleted {
+				if keep != i {
+					guards[keep] = guards[i]
+					ngIDs[keep] = ngID
+				}
 				keep++
 			}
 		}
-		np.watches[pid] = ws[:keep]
+		wl.guards = guards[:keep]
+		wl.ngIDs = ngIDs[:keep]
 	}
 }
 
@@ -1009,7 +1126,7 @@ func (np *NogoodPropagator) buildUnitConflict(ng *nogood, propagatedIdx int, lif
 		np.bumpNogood(ng)
 	}
 	buf := np.conflictBuf[:0]
-	for i, p := range ng.preds {
+	for i, p := range np.predsOf(ng) {
 		if i != propagatedIdx {
 			buf = append(buf, p)
 		}

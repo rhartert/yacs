@@ -317,3 +317,111 @@ func TestResolutionResolverPredEQDecisionWideLiftedFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestResolutionResolverPromoteAndNEMinimization(t *testing.T) {
+	// Exercise promoteMaxPrevDL (all conflict literals below curDL) together
+	// with PredNE minimization and O(1) varBoundsSummary removal.
+	a := NewAssignments()
+	np := NewNogoodPropagator(0.999)
+	res := NewResolutionResolver()
+
+	x := a.NewDomain(0, 10)
+	y := a.NewDomain(0, 10)
+	z := a.NewDomain(0, 10)
+	d := a.NewDomain(0, 1)
+
+	a.NewDecisionLevel() // DL 1
+	a.PostDecision(PredNotEqual(x, 3))
+	a.Post(PredNotEqual(y, 4), a.Reasons().PushSingle(PredNotEqual(x, 3)))
+
+	a.NewDecisionLevel() // DL 2
+	a.PostDecision(PredLowerBound(z, 2))
+	a.Post(PredLowerBound(z, 5), a.Reasons().PushTwo(PredLowerBound(z, 2), PredNotEqual(y, 4)))
+
+	a.NewDecisionLevel() // DL 3 (unused by conflict predicates -> triggers promoteMaxPrevDL)
+	a.PostDecision(PredLowerBound(d, 1))
+
+	conflict := []Predicate{
+		PredLowerBound(z, 5),
+		PredNotEqual(y, 4),
+		PredNotEqual(x, 3),
+	}
+	learned, btLevel, lbd := res.Analyze(a, np, conflict, false, nil)
+	if btLevel != 1 {
+		t.Fatalf("btLevel = %d, want 1", btLevel)
+	}
+	if lbd != 2 {
+		t.Fatalf("lbd = %d, want 2", lbd)
+	}
+	// promoteMaxPrevDL lifts DL 2 as curDL; 1UIP stops at the single DL-2
+	// predicate [z >= 5], and minimization drops [y != 4] (entailed by [x != 3]).
+	if len(learned) != 2 || learned[0] != PredLowerBound(z, 5) || learned[1] != PredNotEqual(x, 3) {
+		t.Fatalf("learned = %v, want [[z >= 5] [x != 3]]", learned)
+	}
+}
+
+func BenchmarkResolutionResolverAnalyze(b *testing.B) {
+	// Build a realistic conflict DAG spanning 20 decision levels with shared
+	// propagation chains so both resolution and recursive minimization are exercised.
+	const (
+		numLevels   = 20
+		varsPerLvl  = 8
+		conflictFan = 6
+	)
+	a := NewAssignments()
+	np := NewNogoodPropagator(0.999)
+	res := NewResolutionResolver()
+
+	vars := make([][]DomainID, numLevels)
+	for lvl := range numLevels {
+		vars[lvl] = make([]DomainID, varsPerLvl)
+		for j := range varsPerLvl {
+			vars[lvl][j] = a.NewDomain(0, 100)
+		}
+	}
+
+	for lvl := range numLevels {
+		a.NewDecisionLevel()
+		a.PostDecision(PredLowerBound(vars[lvl][0], 10))
+		for j := 1; j < varsPerLvl; j++ {
+			var reason ReasonRef
+			switch {
+			case lvl > 0 && j >= 2:
+				reason = a.Reasons().Push([]Predicate{
+					PredLowerBound(vars[lvl][j-1], 10),
+					PredLowerBound(vars[lvl-1][j-1], 10),
+					PredLowerBound(vars[lvl-1][0], 10),
+				})
+			case lvl > 0:
+				reason = a.Reasons().PushTwo(
+					PredLowerBound(vars[lvl][j-1], 10),
+					PredLowerBound(vars[lvl-1][j], 10),
+				)
+			default:
+				reason = a.Reasons().PushSingle(PredLowerBound(vars[lvl][j-1], 10))
+			}
+			a.Post(PredLowerBound(vars[lvl][j], 10), reason)
+		}
+	}
+
+	conflict := make([]Predicate, 0, conflictFan+numLevels)
+	conflict = append(conflict,
+		PredLowerBound(vars[numLevels-1][varsPerLvl-1], 10),
+		PredLowerBound(vars[numLevels-1][varsPerLvl-2], 10),
+	)
+	for lvl := 1; lvl < numLevels-1; lvl++ {
+		conflict = append(conflict, PredLowerBound(vars[lvl][varsPerLvl-1], 10))
+		if lvl%2 == 0 {
+			conflict = append(conflict, PredLowerBound(vars[lvl][varsPerLvl-2], 10))
+		}
+		if lvl%3 == 0 {
+			conflict = append(conflict, PredLowerBound(vars[lvl][varsPerLvl-3], 10))
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		res.Analyze(a, np, conflict, false, nil)
+	}
+}

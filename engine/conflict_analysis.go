@@ -10,68 +10,78 @@ import "fmt"
 // to avoid per-conflict heap allocations on the hot path.
 type ResolutionResolver struct {
 	currDL          *PredicateHeap
-	currSeen        map[Predicate]struct{}
+	seen            predMap[struct{}] // union of currDL, prevDL, and dl==0 predicates seen in this Analyze
 	currVarCount    []int
 	currVarsTouched []DomainID
 	currVarDistinct int
 
-	prevDL    []Predicate
-	prevSeen  map[Predicate]struct{}
-	seenLevel ResetSet
-	maxPrevDL int32
+	prevDL     []Predicate
+	prevDLInfo []predMeta
+	seenLevel  ResetSet
+	maxPrevDL  int32
 
 	bumpedVars ResetSet
 	lbdSet     ResetSet
 
-	tmpReason     []Predicate
-	currList      []Predicate
-	currCollapsed []Predicate
-	prevCollapsed []Predicate
-	prevFinal     []Predicate
-	learnedBuf    []Predicate
-	sxScratch     []Predicate
-	exclScratch   []int32
+	tmpReason        []Predicate
+	currList         []Predicate
+	currCollapsed    []Predicate
+	prevCollapsed    []Predicate
+	prevCollapsedDL  []int32
+	prevCollapsedPos []int32
+	prevFinal        []Predicate
+	prevFinalDL      []int32
+	learnedBuf       []Predicate
+	sxScratch        []Predicate
+	exclScratch      []int32
 
 	// Scratch for semantic collapsing and recursive minimization.
-	varOrder     []DomainID
-	byVar        []varBoundsSummary
-	byVarSet     ResetSet
-	nePredsBuf   []Predicate
-	nePool       []int32
-	minState     map[Predicate]uint32 // generation-tagged: (minGen << 2) | state
-	minGen       uint32
-	minSkipIdx   int
-	minSkipDom   DomainID
-	minVisited   int
-	minReasonBuf []Predicate
-	removedBuf   []bool
+	varOrder       []DomainID
+	byVar          []varBoundsSummary
+	byVarMeta      []varBoundsMeta
+	byVarSet       ResetSet
+	nePredsBuf     []Predicate
+	neMetaBuf      []predMeta
+	nePool         []int32
+	minState       predMap[uint8]
+	minSkipIdx     int
+	minSkipDom     DomainID
+	minCurrDom     DomainID
+	minSkipSummary varBoundsSummary
+	minVisited     int
+	minReasonBuf   []Predicate
+	removedBuf     []bool
 }
 
 // NewResolutionResolver initializes a ResolutionResolver with reusable scratch buffers.
 func NewResolutionResolver() *ResolutionResolver {
 	return &ResolutionResolver{
-		currDL:          NewPredicateHeap(32),
-		currSeen:        make(map[Predicate]struct{}, 32),
-		currVarCount:    make([]int, 32),
-		currVarsTouched: make([]DomainID, 0, 16),
-		prevDL:          make([]Predicate, 0, 32),
-		prevSeen:        make(map[Predicate]struct{}, 32),
-		tmpReason:       make([]Predicate, 0, 32),
-		currList:        make([]Predicate, 0, 16),
-		currCollapsed:   make([]Predicate, 0, 16),
-		prevCollapsed:   make([]Predicate, 0, 32),
-		prevFinal:       make([]Predicate, 0, 32),
-		learnedBuf:      make([]Predicate, 0, 32),
-		sxScratch:       make([]Predicate, 0, 16),
-		exclScratch:     make([]int32, 0, 16),
-		varOrder:        make([]DomainID, 0, 16),
-		byVar:           make([]varBoundsSummary, 32),
-		nePredsBuf:      make([]Predicate, 0, 16),
-		nePool:          make([]int32, 0, 16),
-		minState:        make(map[Predicate]uint32, 64),
-		minGen:          1,
-		minReasonBuf:    make([]Predicate, 0, 64),
-		removedBuf:      make([]bool, 0, 32),
+		currDL:           NewPredicateHeap(32),
+		seen:             newPredMap[struct{}](128, 0),
+		currVarCount:     make([]int, 32),
+		currVarsTouched:  make([]DomainID, 0, 16),
+		prevDL:           make([]Predicate, 0, 32),
+		prevDLInfo:       make([]predMeta, 0, 32),
+		tmpReason:        make([]Predicate, 0, 32),
+		currList:         make([]Predicate, 0, 16),
+		currCollapsed:    make([]Predicate, 0, 16),
+		prevCollapsed:    make([]Predicate, 0, 32),
+		prevCollapsedDL:  make([]int32, 0, 32),
+		prevCollapsedPos: make([]int32, 0, 32),
+		prevFinal:        make([]Predicate, 0, 32),
+		prevFinalDL:      make([]int32, 0, 32),
+		learnedBuf:       make([]Predicate, 0, 32),
+		sxScratch:        make([]Predicate, 0, 16),
+		exclScratch:      make([]int32, 0, 16),
+		varOrder:         make([]DomainID, 0, 16),
+		byVar:            make([]varBoundsSummary, 32),
+		byVarMeta:        make([]varBoundsMeta, 32),
+		nePredsBuf:       make([]Predicate, 0, 16),
+		neMetaBuf:        make([]predMeta, 0, 16),
+		nePool:           make([]int32, 0, 16),
+		minState:         newPredMap[uint8](128, 16384),
+		minReasonBuf:     make([]Predicate, 0, 64),
+		removedBuf:       make([]bool, 0, 32),
 	}
 }
 
@@ -123,7 +133,7 @@ func (r *ResolutionResolver) Analyze(
 		}
 
 		r.currDL.Pop()
-		delete(r.currSeen, top.Pred)
+		r.seen.Delete(top.Pred)
 		r.decCurrVar(top.Pred.Domain())
 
 		r.expandReason(a, nogoods, entry.Reason, curDL, onBumpVar)
@@ -150,9 +160,9 @@ func (r *ResolutionResolver) Analyze(
 	prevCollapsed := r.collapsePrevDL(a)
 
 	// Recursively eliminate previous-level predicates implied by surviving ones.
-	prevFinal := r.minimizePrevDL(a, nogoods)
+	prevFinal, prevFinalDL := r.minimizePrevDL(a, nogoods)
 
-	btLevel := int(maxDecisionLevel(a, prevFinal))
+	btLevel := int(maxInt32(prevFinalDL))
 
 	// CPIP safety guard: if recursive minimization lowered btLevel such that a
 	// multi-predicate CPIP cut would no longer propagate, retain prevCollapsed
@@ -162,7 +172,8 @@ func (r *ResolutionResolver) Analyze(
 		r.sxScratch = r.collectPredsForVar(x, currCollapsed, prevFinal, r.sxScratch[:0])
 		if !r.willPropagateAt(a, x, r.sxScratch, int32(btLevel)) {
 			prevFinal = prevCollapsed
-			btLevel = int(maxDecisionLevel(a, prevFinal))
+			prevFinalDL = r.prevCollapsedDL
+			btLevel = int(maxInt32(prevFinalDL))
 			if decisionPred != NoPredicate {
 				r.sxScratch = r.collectPredsForVar(x, currCollapsed, prevFinal, r.sxScratch[:0])
 				if !r.willPropagateAt(a, x, r.sxScratch, int32(btLevel)) {
@@ -177,7 +188,7 @@ func (r *ResolutionResolver) Analyze(
 	r.learnedBuf = append(r.learnedBuf[:0], currCollapsed...)
 	r.learnedBuf = append(r.learnedBuf, prevFinal...)
 
-	lbd = r.computeLearnedLBD(a, currCollapsed, prevFinal)
+	lbd = r.computeLearnedLBD(curDL, currCollapsed, prevFinalDL)
 	return r.learnedBuf, btLevel, lbd
 }
 
@@ -190,9 +201,8 @@ func (r *ResolutionResolver) AnalyzeAssumptionsConflict(
 	conflict []Predicate,
 	assumptionSet map[Predicate]bool,
 ) []Predicate {
-	r.clearCurrSeen()
+	r.seen.Clear()
 	r.currDL.Clear()
-	r.currList = r.currList[:0]
 
 	for _, p := range conflict {
 		r.pushAssumptionPred(a, p)
@@ -229,59 +239,56 @@ func (r *ResolutionResolver) AnalyzeAssumptionsConflict(
 		}
 	}
 
-	for _, p := range r.currList {
-		delete(r.currSeen, p)
-	}
-	r.currList = r.currList[:0]
+	r.seen.Clear()
 	return core
 }
 
 const (
-	minStateUnvisited     uint32 = 0
-	minStateKeep          uint32 = 1
-	minStateRedundant     uint32 = 2
-	minStateVisiting      uint32 = 3
-	maxMinimizeVisited    int    = 512
-	maxMinStateMapEntries int    = 4096
+	minStateKeep       uint8 = 1
+	minStateRedundant  uint8 = 2
+	minStateVisiting   uint8 = 3
+	maxMinimizeVisited int   = 512
 )
 
+type predMeta struct {
+	dl  int32
+	pos int32
+}
+
+type varBoundsMeta struct {
+	lb predMeta
+	ub predMeta
+}
+
 type varBoundsSummary struct {
-	hasLB bool
-	hasUB bool
-	hasNE bool
-	maxLB int32
-	minUB int32
+	hasLB   bool
+	hasUB   bool
+	neCount uint16
+	maxLB   int32
+	minUB   int32
 }
 
 func (s *varBoundsSummary) add(p Predicate) {
 	v := p.Value()
-	switch p.Kind() {
-	case PredGE:
-		if !s.hasLB || v > s.maxLB {
-			s.hasLB = true
-			s.maxLB = v
+	k := p.Kind()
+	if k == PredNE {
+		if s.neCount < ^uint16(0) {
+			s.neCount++
 		}
-	case PredLE:
-		if !s.hasUB || v < s.minUB {
-			s.hasUB = true
-			s.minUB = v
-		}
-	case PredEQ:
-		if !s.hasLB || v > s.maxLB {
-			s.hasLB = true
-			s.maxLB = v
-		}
-		if !s.hasUB || v < s.minUB {
-			s.hasUB = true
-			s.minUB = v
-		}
-	case PredNE:
-		s.hasNE = true
+		return
+	}
+	if k != PredLE && (!s.hasLB || v > s.maxLB) {
+		s.hasLB = true
+		s.maxLB = v
+	}
+	if k != PredGE && (!s.hasUB || v < s.minUB) {
+		s.hasUB = true
+		s.minUB = v
 	}
 }
 
 func (r *ResolutionResolver) resetScratch() {
-	r.clearCurrSeen()
+	r.seen.Clear()
 	r.currDL.Clear()
 	for _, dom := range r.currVarsTouched {
 		r.currVarCount[dom] = 0
@@ -289,36 +296,24 @@ func (r *ResolutionResolver) resetScratch() {
 	r.currVarsTouched = r.currVarsTouched[:0]
 	r.currVarDistinct = 0
 
-	for _, p := range r.prevDL {
-		delete(r.prevSeen, p)
-	}
-	if len(r.prevSeen) > 0 {
-		clear(r.prevSeen)
-	}
 	r.prevDL = r.prevDL[:0]
+	r.prevDLInfo = r.prevDLInfo[:0]
 	r.seenLevel.Clear()
 	r.maxPrevDL = 0
 	r.bumpedVars.Clear()
-}
-
-func (r *ResolutionResolver) clearCurrSeen() {
-	for _, e := range r.currDL.entries {
-		delete(r.currSeen, e.Pred)
-	}
-	if len(r.currSeen) > 0 {
-		clear(r.currSeen)
-	}
+	r.minState.Clear()
 }
 
 func (r *ResolutionResolver) incCurrVar(dom DomainID) {
 	if int(dom) >= len(r.currVarCount) {
 		r.growCurrVarCount(int(dom) + 1)
 	}
-	if r.currVarCount[dom] == 0 {
+	c := r.currVarCount[dom]
+	if c == 0 {
 		r.currVarDistinct++
 		r.currVarsTouched = append(r.currVarsTouched, dom)
 	}
-	r.currVarCount[dom]++
+	r.currVarCount[dom] = c + 1
 }
 
 func (r *ResolutionResolver) decCurrVar(dom DomainID) {
@@ -343,9 +338,13 @@ func (r *ResolutionResolver) ensureByVar(dom DomainID) {
 
 //go:noinline
 func (r *ResolutionResolver) growByVar(n int) {
-	next := make([]varBoundsSummary, max(n, len(r.byVar)*2))
+	newCap := max(n, len(r.byVar)*2)
+	next := make([]varBoundsSummary, newCap)
 	copy(next, r.byVar)
 	r.byVar = next
+	nextMeta := make([]varBoundsMeta, newCap)
+	copy(nextMeta, r.byVarMeta)
+	r.byVarMeta = nextMeta
 }
 
 // insertPred decomposes PredEQ and routes p to currDL or prevDL based on UpdateInfo.
@@ -361,6 +360,11 @@ func (r *ResolutionResolver) insertPred(
 	if p.Kind() == PredEQ {
 		r.insertPred(a, PredLowerBound(p.Domain(), p.Value()), curDL, onBumpVar)
 		r.insertPred(a, PredUpperBound(p.Domain(), p.Value()), curDL, onBumpVar)
+		return
+	}
+	// Deduplicate across currDL, prevDL, and dl==0 predicates in one probe
+	// before paying for UpdateInfo.
+	if !r.seen.Add(p) {
 		return
 	}
 
@@ -379,11 +383,8 @@ func (r *ResolutionResolver) insertPred(
 	}
 
 	if dl < curDL {
-		if _, exists := r.prevSeen[p]; exists {
-			return
-		}
-		r.prevSeen[p] = struct{}{}
 		r.prevDL = append(r.prevDL, p)
+		r.prevDLInfo = append(r.prevDLInfo, predMeta{dl: dl, pos: pos})
 		r.seenLevel.Add(int(dl))
 		if dl > r.maxPrevDL {
 			r.maxPrevDL = dl
@@ -391,10 +392,6 @@ func (r *ResolutionResolver) insertPred(
 		return
 	}
 
-	if _, exists := r.currSeen[p]; exists {
-		return
-	}
-	r.currSeen[p] = struct{}{}
 	r.incCurrVar(dom)
 	r.currDL.Push(p, trailHeapKey(a, p, pos))
 }
@@ -404,22 +401,23 @@ func (r *ResolutionResolver) promoteMaxPrevDL(a *Assignments) int32 {
 	r.maxPrevDL = 0
 	r.seenLevel.Clear()
 	kept := r.prevDL[:0]
-	for _, p := range r.prevDL {
-		dl, pos, _ := a.UpdateInfo(p)
-		if dl == targetDL {
-			delete(r.prevSeen, p)
-			r.currSeen[p] = struct{}{}
+	keptInfo := r.prevDLInfo[:0]
+	for i, p := range r.prevDL {
+		meta := r.prevDLInfo[i]
+		if meta.dl == targetDL {
 			r.incCurrVar(p.Domain())
-			r.currDL.Push(p, trailHeapKey(a, p, pos))
+			r.currDL.Push(p, trailHeapKey(a, p, meta.pos))
 			continue
 		}
 		kept = append(kept, p)
-		r.seenLevel.Add(int(dl))
-		if dl > r.maxPrevDL {
-			r.maxPrevDL = dl
+		keptInfo = append(keptInfo, meta)
+		r.seenLevel.Add(int(meta.dl))
+		if meta.dl > r.maxPrevDL {
+			r.maxPrevDL = meta.dl
 		}
 	}
 	r.prevDL = kept
+	r.prevDLInfo = keptInfo
 	return targetDL
 }
 
@@ -513,10 +511,19 @@ func (r *ResolutionResolver) willPropagateAt(
 // collapseCurrDL semantically minimizes the remaining current-level predicates,
 // recombining [x >= v] ∧ [x <= v] into a single [x == v] asserting predicate.
 func (r *ResolutionResolver) collapseCurrDL(a *Assignments) []Predicate {
+	n := r.currDL.Len()
+	if n == 0 {
+		r.currCollapsed = r.currCollapsed[:0]
+		return r.currCollapsed
+	}
+	if n == 1 {
+		entry, _ := r.currDL.Pop()
+		r.currCollapsed = append(r.currCollapsed[:0], entry.Pred)
+		return r.currCollapsed
+	}
 	r.currList = r.currList[:0]
 	for r.currDL.Len() > 0 {
 		entry, _ := r.currDL.Pop()
-		delete(r.currSeen, entry.Pred)
 		r.currList = append(r.currList, entry.Pred)
 	}
 	r.currCollapsed = r.collapseSlice(a, r.currList, r.currCollapsed[:0], true)
@@ -525,23 +532,128 @@ func (r *ResolutionResolver) collapseCurrDL(a *Assignments) []Predicate {
 
 // collapsePrevDL semantically minimizes prevDL per variable and drops any
 // previous-level predicate already entailed by currCollapsed. It leaves
-// [x >= v] and [x <= v] separate (combineEQ = false) so minimizePrevDL can
-// independently drop whichever bound is implied by surviving predicates.
+// [x >= v] and [x <= v] separate so minimizePrevDL can independently drop
+// whichever bound is implied by surviving predicates, while preserving each
+// surviving predicate's (dl, pos) from insertPred.
 func (r *ResolutionResolver) collapsePrevDL(a *Assignments) []Predicate {
-	r.prevCollapsed = r.collapseSlice(a, r.prevDL, r.prevCollapsed[:0], false)
+	dst := r.prevCollapsed[:0]
+	dstDL := r.prevCollapsedDL[:0]
+	dstPos := r.prevCollapsedPos[:0]
+
+	if len(r.prevDL) <= 1 {
+		for i, p := range r.prevDL {
+			dst = append(dst, p)
+			dstDL = append(dstDL, r.prevDLInfo[i].dl)
+			dstPos = append(dstPos, r.prevDLInfo[i].pos)
+		}
+		r.prevCollapsed = dst
+		r.prevCollapsedDL = dstDL
+		r.prevCollapsedPos = dstPos
+	} else {
+		r.varOrder = r.varOrder[:0]
+		r.byVarSet.Clear()
+		r.nePredsBuf = r.nePredsBuf[:0]
+		r.neMetaBuf = r.neMetaBuf[:0]
+		r.nePool = r.nePool[:0]
+
+		for i, p := range r.prevDL {
+			meta := r.prevDLInfo[i]
+			dom := p.Domain()
+			r.ensureByVar(dom)
+			if !r.byVarSet.Contains(int(dom)) {
+				r.byVarSet.Add(int(dom))
+				r.byVar[dom] = varBoundsSummary{}
+				r.varOrder = append(r.varOrder, dom)
+			}
+			s := &r.byVar[dom]
+			v := p.Value()
+			switch p.Kind() {
+			case PredGE:
+				if !s.hasLB || v > s.maxLB {
+					s.hasLB = true
+					s.maxLB = v
+					r.byVarMeta[dom].lb = meta
+				}
+			case PredLE:
+				if !s.hasUB || v < s.minUB {
+					s.hasUB = true
+					s.minUB = v
+					r.byVarMeta[dom].ub = meta
+				}
+			case PredNE:
+				if s.neCount < ^uint16(0) {
+					s.neCount++
+				}
+				r.nePredsBuf = append(r.nePredsBuf, p)
+				r.neMetaBuf = append(r.neMetaBuf, meta)
+			}
+		}
+
+		for _, dom := range r.varOrder {
+			s := r.byVar[dom]
+			bm := r.byVarMeta[dom]
+			lo := a.InitLowerBound(dom)
+			if s.hasLB {
+				dst = append(dst, PredLowerBound(dom, s.maxLB))
+				dstDL = append(dstDL, bm.lb.dl)
+				dstPos = append(dstPos, bm.lb.pos)
+				if s.maxLB > lo {
+					lo = s.maxLB
+				}
+			}
+			hi := a.InitUpperBound(dom)
+			if s.hasUB {
+				dst = append(dst, PredUpperBound(dom, s.minUB))
+				dstDL = append(dstDL, bm.ub.dl)
+				dstPos = append(dstPos, bm.ub.pos)
+				if s.minUB < hi {
+					hi = s.minUB
+				}
+			}
+			if s.neCount == 0 {
+				continue
+			}
+
+			neStart := len(r.nePool)
+			for i, p := range r.nePredsBuf {
+				if p.Domain() != dom {
+					continue
+				}
+				v := p.Value()
+				if v < lo || v > hi || containsInt32(r.nePool[neStart:], v) {
+					continue
+				}
+				r.nePool = append(r.nePool, v)
+				meta := r.neMetaBuf[i]
+				dst = append(dst, p)
+				dstDL = append(dstDL, meta.dl)
+				dstPos = append(dstPos, meta.pos)
+			}
+		}
+		r.prevCollapsed = dst
+		r.prevCollapsedDL = dstDL
+		r.prevCollapsedPos = dstPos
+	}
+
 	if len(r.currCollapsed) == 0 || len(r.prevCollapsed) == 0 {
 		return r.prevCollapsed
 	}
 
 	currDom := r.currCollapsed[0].Domain()
 	kept := r.prevCollapsed[:0]
-	for _, p := range r.prevCollapsed {
+	keptDL := r.prevCollapsedDL[:0]
+	keptPos := r.prevCollapsedPos[:0]
+	for i, p := range r.prevCollapsed {
 		if p.Domain() == currDom && entailedByVarPreds(p, r.currCollapsed) {
 			continue
 		}
 		kept = append(kept, p)
+		keptDL = append(keptDL, r.prevCollapsedDL[i])
+		keptPos = append(keptPos, r.prevCollapsedPos[i])
 	}
 	r.prevCollapsed = kept
+	r.prevCollapsedDL = keptDL
+	r.prevCollapsedPos = keptPos
 	return r.prevCollapsed
 }
 
@@ -595,7 +707,7 @@ func (r *ResolutionResolver) collapseSlice(a *Assignments, src []Predicate, dst 
 				hi = s.minUB
 			}
 		}
-		if !s.hasNE {
+		if s.neCount == 0 {
 			continue
 		}
 
@@ -618,10 +730,12 @@ func (r *ResolutionResolver) collapseSlice(a *Assignments, src []Predicate, dst 
 // minimizePrevDL runs memoized recursive minimization over r.prevCollapsed,
 // dropping any non-decision predicate whose explanation chain is fully entailed
 // by root facts and the remaining surviving predicates.
-func (r *ResolutionResolver) minimizePrevDL(a *Assignments, nogoods *NogoodPropagator) []Predicate {
+func (r *ResolutionResolver) minimizePrevDL(a *Assignments, nogoods *NogoodPropagator) ([]Predicate, []int32) {
 	n := len(r.prevCollapsed)
 	if n == 0 {
-		return r.prevCollapsed
+		r.prevFinal = r.prevFinal[:0]
+		r.prevFinalDL = r.prevFinalDL[:0]
+		return r.prevCollapsed, r.prevFinalDL
 	}
 
 	if cap(r.removedBuf) < n {
@@ -634,48 +748,40 @@ func (r *ResolutionResolver) minimizePrevDL(a *Assignments, nogoods *NogoodPropa
 	r.buildMinSummary()
 
 	for i, q := range r.prevCollapsed {
-		dl, pos, ok := a.UpdateInfo(q)
-		if !ok || dl == 0 {
-			r.removedBuf[i] = true
-			continue
-		}
+		pos := r.prevCollapsedPos[i]
 		entry := a.TrailEntryAt(int(pos))
 		if entry.IsDecision {
 			continue
 		}
+		dom := q.Domain()
 		if entry.Reason == NoReason {
 			r.removedBuf[i] = true
-			r.rebuildMinSummaryForVar(q.Domain())
+			r.byVar[dom] = r.summaryWithout(i, q, dom)
 			continue
 		}
 
-		// Invalidate memoized DFS states on every candidate so predicates cached
-		// via a later survivor cannot cause that survivor to self-justify later.
-		r.resetMinState()
+		// Clear per-candidate DFS states so predicates cached via a later
+		// survivor cannot cause that survivor to self-justify later.
+		r.minState.Clear()
 		r.minSkipIdx = i
-		r.minSkipDom = q.Domain()
+		r.minSkipDom = dom
+		r.minSkipSummary = r.summaryWithout(i, q, dom)
 		r.minVisited = 0
 		if r.reasonEntailed(a, nogoods, entry.Reason) {
 			r.removedBuf[i] = true
-			r.rebuildMinSummaryForVar(q.Domain())
+			r.byVar[dom] = r.minSkipSummary
 		}
 	}
 
 	r.prevFinal = r.prevFinal[:0]
+	r.prevFinalDL = r.prevFinalDL[:0]
 	for i, q := range r.prevCollapsed {
 		if !r.removedBuf[i] {
 			r.prevFinal = append(r.prevFinal, q)
+			r.prevFinalDL = append(r.prevFinalDL, r.prevCollapsedDL[i])
 		}
 	}
-	return r.prevFinal
-}
-
-func (r *ResolutionResolver) resetMinState() {
-	r.minGen++
-	if r.minGen >= 1<<30 || len(r.minState) > maxMinStateMapEntries {
-		clear(r.minState)
-		r.minGen = 1
-	}
+	return r.prevFinal, r.prevFinalDL
 }
 
 func (r *ResolutionResolver) reasonEntailed(a *Assignments, nogoods *NogoodPropagator, ref ReasonRef) bool {
@@ -683,12 +789,18 @@ func (r *ResolutionResolver) reasonEntailed(a *Assignments, nogoods *NogoodPropa
 		return true
 	}
 
-	start := len(r.minReasonBuf)
-	if ref.IsNogood() {
-		r.minReasonBuf = nogoods.ResolveReason(ref, r.minReasonBuf)
-	} else {
-		r.minReasonBuf = append(r.minReasonBuf, a.Reasons().Slice(ref)...)
+	if !ref.IsNogood() {
+		// Eager ReasonStore slices are immutable throughout Analyze, so scan in place.
+		for _, rp := range a.Reasons().Slice(ref) {
+			if !r.isPredRedundantDFS(a, nogoods, rp) {
+				return false
+			}
+		}
+		return true
 	}
+
+	start := len(r.minReasonBuf)
+	r.minReasonBuf = nogoods.ResolveReason(ref, r.minReasonBuf)
 	end := len(r.minReasonBuf)
 	for idx := start; idx < end; idx++ {
 		if !r.isPredRedundantDFS(a, nogoods, r.minReasonBuf[idx]) {
@@ -709,8 +821,8 @@ func (r *ResolutionResolver) isPredRedundantDFS(a *Assignments, nogoods *NogoodP
 			r.isPredRedundantDFS(a, nogoods, PredUpperBound(p.Domain(), p.Value()))
 	}
 
-	if raw := r.minState[p]; raw>>2 == r.minGen {
-		return (raw & 3) == minStateRedundant
+	if state, ok := r.minState.Get(p); ok {
+		return state == minStateRedundant
 	}
 
 	dl, pos, ok := a.UpdateInfo(p)
@@ -718,15 +830,15 @@ func (r *ResolutionResolver) isPredRedundantDFS(a *Assignments, nogoods *NogoodP
 		return false
 	}
 	if dl == 0 {
-		r.minState[p] = (r.minGen << 2) | minStateRedundant
+		r.minState.Put(p, minStateRedundant)
 		return true
 	}
 	if !r.seenLevel.Contains(int(dl)) {
-		r.minState[p] = (r.minGen << 2) | minStateKeep
+		r.minState.Put(p, minStateKeep)
 		return false
 	}
 	if r.entailedBySurviving(p) {
-		r.minState[p] = (r.minGen << 2) | minStateRedundant
+		r.minState.Put(p, minStateRedundant)
 		return true
 	}
 
@@ -737,28 +849,34 @@ func (r *ResolutionResolver) isPredRedundantDFS(a *Assignments, nogoods *NogoodP
 
 	entry := a.TrailEntryAt(int(pos))
 	if entry.IsDecision {
-		r.minState[p] = (r.minGen << 2) | minStateKeep
+		r.minState.Put(p, minStateKeep)
 		return false
 	}
 	if entry.Reason == NoReason {
-		r.minState[p] = (r.minGen << 2) | minStateRedundant
+		r.minState.Put(p, minStateRedundant)
 		return true
 	}
 
-	r.minState[p] = (r.minGen << 2) | minStateVisiting
+	r.minState.Put(p, minStateVisiting)
 	if r.reasonEntailed(a, nogoods, entry.Reason) {
-		r.minState[p] = (r.minGen << 2) | minStateRedundant
+		r.minState.Put(p, minStateRedundant)
 		return true
 	}
-	r.minState[p] = (r.minGen << 2) | minStateKeep
+	r.minState.Put(p, minStateKeep)
 	return false
 }
 
 func (r *ResolutionResolver) buildMinSummary() {
 	r.byVarSet.Clear()
-	addAll := func(preds []Predicate) {
-		for _, p := range preds {
+	r.minCurrDom = NoDomain
+	if len(r.currCollapsed) > 0 {
+		first := r.currCollapsed[0].Domain()
+		r.minCurrDom = first
+		for _, p := range r.currCollapsed {
 			dom := p.Domain()
+			if dom != first {
+				r.minCurrDom = NoDomain
+			}
 			r.ensureByVar(dom)
 			if !r.byVarSet.Contains(int(dom)) {
 				r.byVarSet.Add(int(dom))
@@ -767,11 +885,38 @@ func (r *ResolutionResolver) buildMinSummary() {
 			r.byVar[dom].add(p)
 		}
 	}
-	addAll(r.currCollapsed)
-	addAll(r.prevCollapsed)
+	for _, p := range r.prevCollapsed {
+		dom := p.Domain()
+		r.ensureByVar(dom)
+		if !r.byVarSet.Contains(int(dom)) {
+			r.byVarSet.Add(int(dom))
+			r.byVar[dom] = varBoundsSummary{}
+		}
+		r.byVar[dom].add(p)
+	}
 }
 
-func (r *ResolutionResolver) rebuildMinSummaryForVar(dom DomainID) {
+// summaryWithout returns the varBoundsSummary for dom after removing
+// prevCollapsed[skipIdx] (which equals q). For domains distinct from the
+// single current-level domain, collapsePrevDL guarantees at most one PredGE,
+// one PredLE, and no PredEQ per domain, so removal is O(1).
+func (r *ResolutionResolver) summaryWithout(skipIdx int, q Predicate, dom DomainID) varBoundsSummary {
+	if dom != r.minCurrDom && r.minCurrDom != NoDomain || (len(r.currCollapsed) == 0) {
+		s := r.byVar[dom]
+		switch q.Kind() {
+		case PredGE:
+			s.hasLB = false
+			return s
+		case PredLE:
+			s.hasUB = false
+			return s
+		case PredNE:
+			if s.neCount > 0 && s.neCount < ^uint16(0) {
+				s.neCount--
+				return s
+			}
+		}
+	}
 	var s varBoundsSummary
 	for _, p := range r.currCollapsed {
 		if p.Domain() == dom {
@@ -779,65 +924,49 @@ func (r *ResolutionResolver) rebuildMinSummaryForVar(dom DomainID) {
 		}
 	}
 	for i, p := range r.prevCollapsed {
-		if !r.removedBuf[i] && p.Domain() == dom {
+		if i != skipIdx && !r.removedBuf[i] && p.Domain() == dom {
 			s.add(p)
 		}
 	}
-	r.byVar[dom] = s
+	return s
 }
 
 func (r *ResolutionResolver) entailedBySurviving(p Predicate) bool {
 	dom := p.Domain()
-	// For variables other than the candidate being tested, check O(1) bounds
-	// summary first before scanning for exact NE matches.
-	if dom != r.minSkipDom {
+	var s varBoundsSummary
+	if dom == r.minSkipDom {
+		s = r.minSkipSummary
+	} else {
 		if !r.byVarSet.Contains(int(dom)) {
 			return false
 		}
-		s := r.byVar[dom]
-		v := p.Value()
-		switch p.Kind() {
-		case PredGE:
-			return s.hasLB && s.maxLB >= v
-		case PredLE:
-			return s.hasUB && s.minUB <= v
-		case PredNE:
-			if (s.hasLB && v < s.maxLB) || (s.hasUB && v > s.minUB) {
-				return true
-			}
-			if !s.hasNE {
-				return false
-			}
-			for _, q := range r.currCollapsed {
-				if q == p {
-					return true
-				}
-			}
-			for i, q := range r.prevCollapsed {
-				if !r.removedBuf[i] && q == p {
-					return true
-				}
-			}
-			return false
-		}
-		return false
+		s = r.byVar[dom]
 	}
 
-	// For minSkipDom itself, check surviving predicates excluding prevCollapsed[minSkipIdx].
 	v := p.Value()
-	kind := p.Kind()
-	for _, q := range r.currCollapsed {
-		if q.Domain() == dom && predicateEntails(q, kind, v) {
+	switch p.Kind() {
+	case PredGE:
+		return s.hasLB && s.maxLB >= v
+	case PredLE:
+		return s.hasUB && s.minUB <= v
+	case PredNE:
+		if (s.hasLB && v < s.maxLB) || (s.hasUB && v > s.minUB) {
 			return true
 		}
-	}
-	for i, q := range r.prevCollapsed {
-		if i == r.minSkipIdx || r.removedBuf[i] {
-			continue
+		if s.neCount == 0 {
+			return false
 		}
-		if q.Domain() == dom && predicateEntails(q, kind, v) {
-			return true
+		for _, q := range r.currCollapsed {
+			if q == p {
+				return true
+			}
 		}
+		for i, q := range r.prevCollapsed {
+			if i != r.minSkipIdx && !r.removedBuf[i] && q == p {
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }
@@ -861,24 +990,20 @@ func (r *ResolutionResolver) collectPredsForVar(
 }
 
 // computeLearnedLBD counts distinct non-zero decision levels in the learned
-// nogood. All predicates in currCollapsed share the conflict decision level, so
-// inspecting currCollapsed[0] counts that level once without re-querying the rest.
-func (r *ResolutionResolver) computeLearnedLBD(a *Assignments, currCollapsed, prevFinal []Predicate) uint32 {
-	if len(currCollapsed) == 0 && len(prevFinal) == 0 {
+// nogood. All predicates in currCollapsed share curDL, so curDL is counted once
+// without re-querying Assignments.
+func (r *ResolutionResolver) computeLearnedLBD(curDL int32, currCollapsed []Predicate, prevFinalDL []int32) uint32 {
+	if len(currCollapsed) == 0 && len(prevFinalDL) == 0 {
 		return 0
 	}
 	r.lbdSet.Clear()
 	var count uint32
-	if len(currCollapsed) > 0 {
-		dl, _, ok := a.UpdateInfo(currCollapsed[0])
-		if ok && dl > 0 {
-			r.lbdSet.Add(int(dl))
-			count++
-		}
+	if len(currCollapsed) > 0 && curDL > 0 {
+		r.lbdSet.Add(int(curDL))
+		count++
 	}
-	for _, p := range prevFinal {
-		dl, _, ok := a.UpdateInfo(p)
-		if ok && dl > 0 && !r.lbdSet.Contains(int(dl)) {
+	for _, dl := range prevFinalDL {
+		if dl > 0 && !r.lbdSet.Contains(int(dl)) {
 			r.lbdSet.Add(int(dl))
 			count++
 		}
@@ -917,15 +1042,13 @@ func (r *ResolutionResolver) pushAssumptionPred(a *Assignments, p Predicate) {
 		r.pushAssumptionPred(a, PredUpperBound(p.Domain(), p.Value()))
 		return
 	}
+	if !r.seen.Add(p) {
+		return
+	}
 	dl, pos, ok := a.UpdateInfo(p)
 	if !ok || dl == 0 {
 		return
 	}
-	if _, exists := r.currSeen[p]; exists {
-		return
-	}
-	r.currSeen[p] = struct{}{}
-	r.currList = append(r.currList, p)
 	r.currDL.Push(p, trailHeapKey(a, p, pos))
 }
 
@@ -940,14 +1063,14 @@ func trailHeapKey(a *Assignments, p Predicate, pos int32) uint64 {
 	return key
 }
 
-func maxDecisionLevel(a *Assignments, preds []Predicate) int32 {
-	var maxDL int32
-	for _, p := range preds {
-		if dl, _, ok := a.UpdateInfo(p); ok && dl > maxDL {
-			maxDL = dl
+func maxInt32(vals []int32) int32 {
+	var maxVal int32
+	for _, v := range vals {
+		if v > maxVal {
+			maxVal = v
 		}
 	}
-	return maxDL
+	return maxVal
 }
 
 func entailedByVarPreds(p Predicate, preds []Predicate) bool {

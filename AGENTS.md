@@ -47,12 +47,13 @@ go test -fuzz=Fuzz -fuzztime=5s .
 
 - **Protect hot paths**: Propagation, `Assignments.Post`, `PredicateTracker`, conflict analysis, and backtracking dominate runtime — avoid unnecessary heap allocations and extra passes.
 - **Reuse scratch storage**: Prefer solver/propagator-owned reusable scratch buffers and O(1)-resettable `ResetSet`s over per-call temporary slice or map allocations inside propagation and analysis loops.
+- **Keep hot loops flat and benchmark refactors**: Keep tight inner loops flat when abstractions hurt inlining or register pressure. Verify non-trivial hot-path refactors with before/after microbenchmarks (`ns/op`, `allocs/op`) and an end-to-end equivalence and timing check.
 - **Zero external dependencies**: Keep `go.mod` free of external requires.
 
 ## Testing & Conventions
 
 - Keep all code `gofmt`-formatted and passing `golangci-lint run ./...` with zero warnings.
-- **Keep code flat and simple**: Prefer early returns, small focused helpers, and concise doc comments for non-obvious encodings and invariants.
+- **Evidence-gated heuristics & self-contained backlog notes**: Do not bundle unbenchmarked optional heuristics or tuning knobs into PRs. Record postponed or rejected ideas as standalone files in `docs/backlog/` that are self-contained without prior conversation context.
 - **Format-free library packages**: Do not print to stdout/stderr inside `engine/`, `propagators/`, or root `yacs`; emit structured telemetry via `Options.OnEvent` (`engine.SearchEvent`).
 - Pair unit tests 1:1 with source files (`foo.go` ↔ `foo_test.go`). Validate returned solutions directly against raw problem constraints, not just expected counts or optima.
 - Check `docs/backlog/README.md` before proposing new propagators or optimizations so postponed/rejected ideas are not re-explored without new evidence.

@@ -10,6 +10,7 @@ Lightweight in-repo tracker for YACS solver ideas, postponed features, and rejec
 | [prec-fork-join-disjunctive.md](prec-fork-join-disjunctive.md) | `idea` | Disjunctive cliques anchored to a shared predecessor (fork) or shared successor (join) |
 | [pair-tt-two-hop.md](pair-tt-two-hop.md) | `idea` | Two-step timetable push cascade guarded by warmup and exponential backoff |
 | [time-indexed-lp-gate.md](time-indexed-lp-gate.md) | `idea` | Feasibility test for a time-indexed linear programming relaxation on hard packing cores |
+| [ttef-gating-and-backoff.md](ttef-gating-and-backoff.md) | `idea` | Search-time depth gating, backoff, and caching to cut wasted `TimeTableEdgeFinding` sweeps |
 | [tt-interior-hole-pruning.md](tt-interior-hole-pruning.md) | `postponed` | Removing narrow forbidden start-time gaps strictly inside a task's `[est, lst]` window |
 | [dynamic-plateau-disjunctive.md](dynamic-plateau-disjunctive.md) | `rejected` | Mid-search disjunctive cliques formed over background mandatory-part plateaus |
 | [chaingap-and-mpack.md](chaingap-and-mpack.md) | `rejected` | Five localized cumulative/precedence rules that showed no net gain in search |

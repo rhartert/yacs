@@ -484,6 +484,111 @@ func TestTimeTableDisjunctiveLargeCoverSortFallback(t *testing.T) {
 	}
 }
 
+func TestTimeTableDisjunctiveMaxHeightAndCutoffEarlyExits(t *testing.T) {
+	t.Run("O(1) exit skips candidate selection when top two demands fit beside peak", func(t *testing.T) {
+		s := engine.NewSolver()
+		prof := s.NewIntVar(3, 3) // dur=2 => maxHeight=2
+		t0 := s.NewIntVar(1, 4)   // dur=3, dem=2
+		t1 := s.NewIntVar(0, 6)   // dur=5, dem=2
+		prop := NewTimeTableDisjunctive([]Task{
+			{Start: prof, Duration: 2, Demand: engine.ConstVar(2)},
+			{Start: t0, Duration: 3, Demand: engine.ConstVar(2)},
+			{Start: t1, Duration: 5, Demand: engine.ConstVar(2)},
+		}, engine.ConstVar(6))
+		ttdrTestAttachVerifier(t, prop)
+		if err := s.AddPropagator(prop); err != nil {
+			t.Fatal(err)
+		}
+		if len(prop.pushing) != 0 || len(prop.pushed) != 0 {
+			t.Fatalf("expected O(1) early exit with empty candidate buffers, got pushing=%d pushed=%d",
+				len(prop.pushing), len(prop.pushed))
+		}
+	})
+
+	t.Run("otherMaxDem uses maxDem2 for unique max demand task", func(t *testing.T) {
+		// cap=10, profile height=2 at t=2 and height=4 at t=5 (maxHeight=4).
+		// Unfixed demands: tMax=5, tA=2, tB=2 => maxDem1=5, maxDem2=2.
+		// Global gate: 10-5-2=3 < maxHeight(4), so selectPushingCandidates runs.
+		// For tMax, otherMax=maxDem2=2 gives cutoff=10-2-5=3 >= h(2)=2, so tMax
+		// is excluded without querying moiB (using maxDem1=5 would give cutoff=0).
+		s := engine.NewSolver()
+		pA := s.NewIntVar(2, 2)
+		pB := s.NewIntVar(5, 5)
+		tMax := s.NewIntVar(0, 5) // dur=3 => moi=[2, 5], extOnly=true
+		tA := s.NewIntVar(10, 14) // dur=3 => moi=[12, 14], height=0
+		tB := s.NewIntVar(10, 14) // dur=3 => moi=[12, 14], height=0
+		prop := NewTimeTableDisjunctive([]Task{
+			{Start: pA, Duration: 1, Demand: engine.ConstVar(2)},
+			{Start: pB, Duration: 1, Demand: engine.ConstVar(4)},
+			{Start: tMax, Duration: 3, Demand: engine.ConstVar(5)},
+			{Start: tA, Duration: 3, Demand: engine.ConstVar(2)},
+			{Start: tB, Duration: 3, Demand: engine.ConstVar(2)},
+		}, engine.ConstVar(10))
+		ttdrTestAttachVerifier(t, prop)
+		if err := s.AddPropagator(prop); err != nil {
+			t.Fatal(err)
+		}
+		if len(prop.pushing) != 0 {
+			t.Fatalf("expected tMax to be filtered via otherMax=maxDem2, got pushing=%v", prop.pushing)
+		}
+	})
+
+	t.Run("negative cutoff preserves exact minCons for extOnly and full-interval pushes", func(t *testing.T) {
+		// cap=6, maxDem1=4 (ti), maxDem2=3 (tOther) => ti has cutoff=6-4-3=-1 < 0.
+		// Task tj has dem=1 < maxDem2; exact minCons=2 is required so gap=0 < 1
+		// pushes tj >= 3 at root (a placeholder minCons=0 would give gap=2 and miss it).
+		for _, tc := range []struct {
+			name string
+			full bool
+		}{
+			{"extOnly", false},
+			{"fullInterval", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := engine.NewSolver()
+				ti := s.NewIntVar(0, 5)      // dur=3 => moi=[2, 5]
+				tOther := s.NewIntVar(9, 10) // dur=2, dem=3 sets maxDem2=3
+				var tj engine.IntVar
+				tasks := []Task{
+					{Start: ti, Duration: 3, Demand: engine.ConstVar(4)},
+					{Start: tOther, Duration: 2, Demand: engine.ConstVar(3)},
+				}
+				if tc.full {
+					pFull := s.NewIntVar(2, 2)
+					ti = s.NewIntVar(0, 6) // dur=3 => moi=[2, 6], b-a=4 > 3 (full interval)
+					tj = s.NewIntVar(2, 7) // dur=5 => pushed >= 3
+					tasks = []Task{
+						{Start: pFull, Duration: 5, Demand: engine.ConstVar(2)},
+						{Start: ti, Duration: 3, Demand: engine.ConstVar(4)},
+						{Start: tOther, Duration: 2, Demand: engine.ConstVar(3)},
+						{Start: tj, Duration: 5, Demand: engine.ConstVar(1)},
+					}
+				} else {
+					pA := s.NewIntVar(2, 2)
+					pB := s.NewIntVar(5, 5)
+					tj = s.NewIntVar(1, 6) // dur=5 => pushed >= 3
+					tasks = append(tasks,
+						Task{Start: pA, Duration: 1, Demand: engine.ConstVar(2)},
+						Task{Start: pB, Duration: 1, Demand: engine.ConstVar(2)},
+						Task{Start: tj, Duration: 5, Demand: engine.ConstVar(1)},
+					)
+				}
+				prop := NewTimeTableDisjunctive(tasks, engine.ConstVar(6))
+				ttdrTestAttachVerifier(t, prop)
+				if err := s.AddPropagator(prop); err != nil {
+					t.Fatal(err)
+				}
+				if st, _ := s.SolveWithAssumptions([]engine.Predicate{tj.LE(2)}); st != engine.Unsatisfiable {
+					t.Fatalf("tj<=2 status=%v, want Unsatisfiable", st)
+				}
+				if s.Statistics().Decisions != 0 {
+					t.Fatalf("decisions=%d, want 0", s.Statistics().Decisions)
+				}
+			})
+		}
+	})
+}
+
 func TestTimeTableDisjunctiveTaskWorkSize(t *testing.T) {
 	if got := unsafe.Sizeof(ttdrTaskWork{}); got != 64 {
 		t.Fatalf("unsafe.Sizeof(ttdrTaskWork{}) = %d, want 64", got)

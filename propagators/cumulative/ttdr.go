@@ -196,13 +196,12 @@ func (p *TimeTableDisjunctive) Propagate(ctx *engine.PropagationContext) bool {
 	}
 
 	anyPosted := prep.peakPosted
-	maxFreeDur, maxDem := p.preparePassCoords(ctx)
-	if len(p.unfixed) < 2 {
-		prof.finish(ctx, &p.cursor, ubCap, anyPosted)
-		return true
+	maxFreeDur, maxDem1, maxDem2 := p.preparePassCoords(ctx)
+	var bounds ttdrPushBounds
+	hasPushing := false
+	if len(p.unfixed) >= 2 && canAnyPairPush(ubCap, maxDem1, maxDem2, prof.cachedMaxHeight) {
+		bounds, hasPushing = p.selectPushingCandidates(ubCap, maxFreeDur, maxDem1, maxDem2, prof.cachedMaxHeight)
 	}
-
-	bounds, hasPushing := p.selectPushingCandidates(ubCap, maxFreeDur, maxDem)
 	fwdPushed := false
 	if hasPushing {
 		if maxPushedDem, hasPushed := p.selectPushed(bounds, false); hasPushed {
@@ -223,10 +222,10 @@ func (p *TimeTableDisjunctive) Propagate(ctx *engine.PropagationContext) bool {
 		}
 		ubCap = prep.ubCap
 		anyPosted = anyPosted || prep.peakPosted
-		maxFreeDur, maxDem = p.preparePassCoords(ctx)
+		maxFreeDur, maxDem1, maxDem2 = p.preparePassCoords(ctx)
 		hasPushing = false
-		if len(p.unfixed) >= 2 {
-			bounds, hasPushing = p.selectPushingCandidates(ubCap, maxFreeDur, maxDem)
+		if len(p.unfixed) >= 2 && canAnyPairPush(ubCap, maxDem1, maxDem2, prof.cachedMaxHeight) {
+			bounds, hasPushing = p.selectPushingCandidates(ubCap, maxFreeDur, maxDem1, maxDem2, prof.cachedMaxHeight)
 		}
 	}
 
@@ -244,7 +243,11 @@ func (p *TimeTableDisjunctive) Propagate(ctx *engine.PropagationContext) bool {
 	return true
 }
 
-func (p *TimeTableDisjunctive) preparePassCoords(ctx *engine.PropagationContext) (maxFreeDur, maxDem int64) {
+func canAnyPairPush(ubCap, maxDem1, maxDem2, maxHeight int64) bool {
+	return maxDem1 > ubCap || maxDem2 > ubCap-maxDem1 || ubCap-maxDem1-maxDem2 < maxHeight
+}
+
+func (p *TimeTableDisjunctive) preparePassCoords(ctx *engine.PropagationContext) (maxFreeDur, maxDem1, maxDem2 int64) {
 	prof := p.prof
 	state := prof.state
 	shared := prof.hasSharedStarts
@@ -303,12 +306,17 @@ func (p *TimeTableDisjunctive) preparePassCoords(ctx *engine.PropagationContext)
 		if freeDur > maxFreeDur {
 			maxFreeDur = freeDur
 		}
-		if dem := int64(dem32); dem > maxDem {
-			maxDem = dem
+		if dem := int64(dem32); dem > maxDem2 {
+			if dem >= maxDem1 {
+				maxDem2 = maxDem1
+				maxDem1 = dem
+			} else {
+				maxDem2 = dem
+			}
 		}
 	}
 	p.unfixed = unfixed
-	return maxFreeDur, maxDem
+	return maxFreeDur, maxDem1, maxDem2
 }
 
 type ttdrPushBounds struct {
@@ -321,9 +329,8 @@ type ttdrPushBounds struct {
 // can collide with another unfixed task under Propositions 6 & 7, computing
 // both forward and backward candidate envelope bounds in one pass.
 func (p *TimeTableDisjunctive) selectPushingCandidates(
-	ubCap, maxFreeDur, maxDem int64,
+	ubCap, maxFreeDur, maxDem1, maxDem2, maxHeight int64,
 ) (ttdrPushBounds, bool) {
-	prof := p.prof
 	work := p.work
 	unfixed := p.unfixed
 	pushing := p.pushing[:0]
@@ -340,33 +347,87 @@ func (p *TimeTableDisjunctive) selectPushingCandidates(
 		if moiB-moiA+1 > maxFreeDur {
 			continue
 		}
-		dem := int64(w.dem)
-		extOnly := w.hasMP || (moiB-moiA) <= w.freeDur
-		var minCons int64
+		cand, keep, gap := p.evalPushingCandidate(i32, w, ubCap, maxDem1, maxDem2, maxHeight)
+		if !keep {
+			continue
+		}
+		pushing = append(pushing, cand)
+		if moiA > bounds.maxMoiA {
+			bounds.maxMoiA = moiA
+		}
+		if moiB < bounds.minMoiB {
+			bounds.minMoiB = moiB
+		}
+		if gap < bounds.minGap {
+			bounds.minGap = gap
+		}
+	}
+	p.pushing = pushing
+	return bounds, len(pushing) > 0
+}
+
+// evalPushingCandidate checks demand and profile-consumption bounds for a task
+// that already passed the interval-width filter. Kept out of line so the loop
+// in selectPushingCandidates stays register-light for rejected tasks.
+//
+//go:noinline
+func (p *TimeTableDisjunctive) evalPushingCandidate(
+	i32 int32,
+	w *ttdrTaskWork,
+	ubCap, maxDem1, maxDem2, maxHeight int64,
+) (ttdrCandidate, bool, int64) {
+	prof := p.prof
+	dem := int64(w.dem)
+	capRem1 := ubCap - maxDem1
+	// Since canAnyPairPush guaranteed maxDem1 + maxDem2 + maxHeight > ubCap,
+	// minPush1 is strictly below maxDem1, so dem <= minPush1 never skips the
+	// maxDem1 task itself without needing a separate dem == maxDem1 branch.
+	if capRem1 >= 0 && maxHeight <= capRem1 && dem <= capRem1-maxHeight {
+		return ttdrCandidate{}, false, 0
+	}
+	capRem := capRem1
+	if dem == maxDem1 {
+		capRem = ubCap - maxDem2
+	}
+	moiA := w.moiA
+	moiB := w.moiB
+	extOnly := w.hasMP || (moiB-moiA) <= w.freeDur
+	hasCutoff := capRem >= dem
+	var minCons int64
+	switch {
+	case len(prof.segs) < 3:
+		if hasCutoff {
+			return ttdrCandidate{}, false, 0
+		}
+	case hasCutoff:
+		cutoff := capRem - dem
+		if extOnly {
+			hA := prof.heightAt(moiA)
+			if hA <= cutoff {
+				return ttdrCandidate{}, false, 0
+			}
+			hB := prof.heightAt(moiB)
+			if hB <= cutoff {
+				return ttdrCandidate{}, false, 0
+			}
+			minCons = min(hA, hB)
+		} else {
+			var keep bool
+			minCons, keep = prof.minHeightClosedAbove(moiA, moiB, cutoff)
+			if !keep {
+				return ttdrCandidate{}, false, 0
+			}
+		}
+	default:
+		// When dem + otherMax > ubCap (cutoff < 0), compute exact minCons
+		// so sweepPairs keeps the true gap for smaller tasks dem_j < otherMax.
 		if extOnly {
 			minCons = min(prof.heightAt(moiA), prof.heightAt(moiB))
 		} else {
 			minCons = prof.minHeightClosed(moiA, moiB)
 		}
-		if ubCap-dem-minCons < maxDem {
-			pushing = append(pushing, ttdrCandidate{
-				task:    i32,
-				extOnly: extOnly,
-				minCons: minCons,
-			})
-			if moiA > bounds.maxMoiA {
-				bounds.maxMoiA = moiA
-			}
-			if moiB < bounds.minMoiB {
-				bounds.minMoiB = moiB
-			}
-			if gap := ubCap - dem - minCons; gap < bounds.minGap {
-				bounds.minGap = gap
-			}
-		}
 	}
-	p.pushing = pushing
-	return bounds, len(pushing) > 0
+	return ttdrCandidate{task: i32, extOnly: extOnly, minCons: minCons}, true, ubCap - dem - minCons
 }
 
 func (p *TimeTableDisjunctive) selectPushed(bounds ttdrPushBounds, backward bool) (maxPushedDem int64, ok bool) {

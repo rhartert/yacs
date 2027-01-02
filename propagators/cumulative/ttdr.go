@@ -42,15 +42,11 @@ type TimeTableDisjunctive struct {
 	// cannot mask bounds or profile changes from TTDR.
 	cursor profileCursor
 
-	// Unmirrored per-pass working arrays (updated locally without mutating prof.state).
-	curEst      []int64
-	curLst      []int64
-	freeDur     []int64
-	freeEct     []int64
-	backFreeEst []int64
-	moiA        []int64
-	moiB        []int64
-	hasMP       []bool
+	// Unmirrored per-pass working state packed into 64-byte cache lines
+	// (updated locally without mutating prof.state). unfixed lists active
+	// unfixed task indices in ascending task order.
+	work    []ttdrTaskWork
+	unfixed []int32
 
 	// Reusable Algorithm 3 candidate buffers.
 	pushing []ttdrCandidate
@@ -72,6 +68,23 @@ type TimeTableDisjunctive struct {
 	reasonBuf []engine.Predicate
 
 	debug *ttdrDebug // nil in production; set only by tests
+}
+
+// ttdrTaskWork packs hot per-task working coordinates into a single 64-byte
+// cache line so candidate selection and the pair sweep avoid multi-slice
+// gathers and strided prof.state reads.
+type ttdrTaskWork struct {
+	freeDur     int64
+	freeEct     int64
+	backFreeEst int64
+	moiA        int64
+	moiB        int64
+	curEst      int32
+	curLst      int32
+	dur         int32
+	dem         int32
+	hasMP       bool
+	_           [7]byte
 }
 
 type ttdrCandidate struct {
@@ -125,14 +138,8 @@ func (p *TimeTableDisjunctive) Init(ctx *engine.InitContext) error {
 }
 
 func (p *TimeTableDisjunctive) allocScratch(n int) {
-	p.curEst = make([]int64, n)
-	p.curLst = make([]int64, n)
-	p.freeDur = make([]int64, n)
-	p.freeEct = make([]int64, n)
-	p.backFreeEst = make([]int64, n)
-	p.moiA = make([]int64, n)
-	p.moiB = make([]int64, n)
-	p.hasMP = make([]bool, n)
+	p.work = make([]ttdrTaskWork, n)
+	p.unfixed = make([]int32, 0, n)
 
 	p.pushing = make([]ttdrCandidate, 0, n)
 	p.pushed = make([]int32, 0, n)
@@ -189,8 +196,8 @@ func (p *TimeTableDisjunctive) Propagate(ctx *engine.PropagationContext) bool {
 	}
 
 	anyPosted := prep.peakPosted
-	nUnfixed, maxFreeDur, maxDem := p.preparePassCoords(ctx)
-	if nUnfixed < 2 {
+	maxFreeDur, maxDem := p.preparePassCoords(ctx)
+	if len(p.unfixed) < 2 {
 		prof.finish(ctx, &p.cursor, ubCap, anyPosted)
 		return true
 	}
@@ -216,9 +223,9 @@ func (p *TimeTableDisjunctive) Propagate(ctx *engine.PropagationContext) bool {
 		}
 		ubCap = prep.ubCap
 		anyPosted = anyPosted || prep.peakPosted
-		nUnfixed, maxFreeDur, maxDem = p.preparePassCoords(ctx)
+		maxFreeDur, maxDem = p.preparePassCoords(ctx)
 		hasPushing = false
-		if nUnfixed >= 2 {
+		if len(p.unfixed) >= 2 {
 			bounds, hasPushing = p.selectPushingCandidates(ubCap, maxFreeDur, maxDem)
 		}
 	}
@@ -237,63 +244,71 @@ func (p *TimeTableDisjunctive) Propagate(ctx *engine.PropagationContext) bool {
 	return true
 }
 
-func (p *TimeTableDisjunctive) preparePassCoords(ctx *engine.PropagationContext) (nUnfixed int, maxFreeDur, maxDem int64) {
+func (p *TimeTableDisjunctive) preparePassCoords(ctx *engine.PropagationContext) (maxFreeDur, maxDem int64) {
 	prof := p.prof
 	state := prof.state
 	shared := prof.hasSharedStarts
+	work := p.work
+	unfixed := p.unfixed[:0]
 
 	for i := range state {
 		st := &state[i]
-		dem := int64(st.dem)
-		if dem <= 0 {
-			p.freeDur[i] = 0
+		dem32 := st.dem
+		if dem32 <= 0 {
 			continue
 		}
-		dur := int64(st.dur)
-		est := int64(st.est)
-		lst := int64(st.lst)
+		est32 := st.est
+		lst32 := st.lst
 		if shared {
-			est = int64(ctx.LowerBound(st.start))
-			lst = int64(ctx.UpperBound(st.start))
+			est32 = ctx.LowerBound(st.start)
+			lst32 = ctx.UpperBound(st.start)
 		}
 		// Fixed tasks have freeDur == 0 (since dur >= 1 implies lst < est+dur)
-		// and are skipped by all consumers of curEst/curLst/hasMP/moi*/freeEct.
-		if lst <= est {
-			p.freeDur[i] = 0
+		// and are excluded from unfixed, so all downstream consumers skip them.
+		if lst32 <= est32 {
 			continue
 		}
+		dur32 := st.dur
+		est := int64(est32)
+		lst := int64(lst32)
+		dur := int64(dur32)
 		earliestEnd := est + dur
-		p.curEst[i] = est
-		p.curLst[i] = lst
+
+		w := &work[i]
+		w.curEst = est32
+		w.curLst = lst32
+		w.dur = dur32
+		w.dem = dem32
 
 		var freeDur int64
 		if lst < earliestEnd {
-			p.hasMP[i] = true
+			w.hasMP = true
 			freeDur = lst - est
-			p.freeDur[i] = freeDur
-			p.freeEct[i] = lst
-			p.backFreeEst[i] = earliestEnd
-			p.moiA[i] = lst - 1
-			p.moiB[i] = earliestEnd
+			w.freeDur = freeDur
+			w.freeEct = lst
+			w.backFreeEst = earliestEnd
+			w.moiA = lst - 1
+			w.moiB = earliestEnd
 		} else {
-			p.hasMP[i] = false
+			w.hasMP = false
 			freeDur = dur
-			p.freeDur[i] = dur
-			p.freeEct[i] = earliestEnd
-			p.backFreeEst[i] = lst
-			p.moiA[i] = earliestEnd - 1
-			p.moiB[i] = lst
+			w.freeDur = dur
+			w.freeEct = earliestEnd
+			w.backFreeEst = lst
+			w.moiA = earliestEnd - 1
+			w.moiB = lst
 		}
 
-		nUnfixed++
+		unfixed = append(unfixed, int32(i))
 		if freeDur > maxFreeDur {
 			maxFreeDur = freeDur
 		}
-		if dem > maxDem {
+		if dem := int64(dem32); dem > maxDem {
 			maxDem = dem
 		}
 	}
-	return nUnfixed, maxFreeDur, maxDem
+	p.unfixed = unfixed
+	return maxFreeDur, maxDem
 }
 
 type ttdrPushBounds struct {
@@ -309,7 +324,8 @@ func (p *TimeTableDisjunctive) selectPushingCandidates(
 	ubCap, maxFreeDur, maxDem int64,
 ) (ttdrPushBounds, bool) {
 	prof := p.prof
-	state := prof.state
+	work := p.work
+	unfixed := p.unfixed
 	pushing := p.pushing[:0]
 	bounds := ttdrPushBounds{
 		maxMoiA: math.MinInt64,
@@ -317,18 +333,15 @@ func (p *TimeTableDisjunctive) selectPushingCandidates(
 		minGap:  math.MaxInt64,
 	}
 
-	for i := range state {
-		dem := int64(state[i].dem)
-		freeDur := p.freeDur[i]
-		if dem <= 0 || freeDur <= 0 {
-			continue
-		}
-		moiA := p.moiA[i]
-		moiB := p.moiB[i]
+	for _, i32 := range unfixed {
+		w := &work[i32]
+		moiA := w.moiA
+		moiB := w.moiB
 		if moiB-moiA+1 > maxFreeDur {
 			continue
 		}
-		extOnly := p.hasMP[i] || (moiB-moiA) <= freeDur
+		dem := int64(w.dem)
+		extOnly := w.hasMP || (moiB-moiA) <= w.freeDur
 		var minCons int64
 		if extOnly {
 			minCons = min(prof.heightAt(moiA), prof.heightAt(moiB))
@@ -337,7 +350,7 @@ func (p *TimeTableDisjunctive) selectPushingCandidates(
 		}
 		if ubCap-dem-minCons < maxDem {
 			pushing = append(pushing, ttdrCandidate{
-				task:    int32(i),
+				task:    i32,
 				extOnly: extOnly,
 				minCons: minCons,
 			})
@@ -357,23 +370,25 @@ func (p *TimeTableDisjunctive) selectPushingCandidates(
 }
 
 func (p *TimeTableDisjunctive) selectPushed(bounds ttdrPushBounds, backward bool) (maxPushedDem int64, ok bool) {
-	state := p.prof.state
+	work := p.work
+	unfixed := p.unfixed
 	pushed := p.pushed[:0]
 	minGap := bounds.minGap
-	for j := range state {
-		demJ := int64(state[j].dem)
-		if demJ <= 0 || demJ <= minGap || p.freeDur[j] <= 0 {
+	for _, j32 := range unfixed {
+		w := &work[j32]
+		demJ := int64(w.dem)
+		if demJ <= minGap {
 			continue
 		}
 		var hit bool
 		if !backward {
-			hit = p.curEst[j] <= bounds.maxMoiA && bounds.minMoiB < p.freeEct[j]
+			hit = int64(w.curEst) <= bounds.maxMoiA && bounds.minMoiB < w.freeEct
 		} else {
-			lctJ := p.curLst[j] + int64(state[j].dur)
-			hit = lctJ > bounds.minMoiB && p.backFreeEst[j] <= bounds.maxMoiA
+			lctJ := int64(w.curLst) + int64(w.dur)
+			hit = lctJ > bounds.minMoiB && w.backFreeEst <= bounds.maxMoiA
 		}
 		if hit {
-			pushed = append(pushed, int32(j))
+			pushed = append(pushed, j32)
 			if demJ > maxPushedDem {
 				maxPushedDem = demJ
 			}
@@ -391,46 +406,43 @@ func (p *TimeTableDisjunctive) sweepPairs(
 	prof := p.prof
 	state := prof.state
 	shared := prof.hasSharedStarts
+	work := p.work
 	pushing := p.pushing
 	pushed := p.pushed
-	curEst := p.curEst
-	curLst := p.curLst
-	freeEct := p.freeEct
-	backFreeEst := p.backFreeEst
-	moiA := p.moiA
-	moiB := p.moiB
 
 	for _, cand := range pushing {
 		i := int(cand.task)
-		gap := ubCap - int64(state[i].dem) - cand.minCons
+		wi := &work[i]
+		gap := ubCap - int64(wi.dem) - cand.minCons
 		if gap >= maxPushedDem {
 			continue
 		}
-		a := moiA[i]
-		b := moiB[i]
+		a := wi.moiA
+		b := wi.moiB
 
 		for _, j32 := range pushed {
 			j := int(j32)
-			if j == i || int64(state[j].dem) <= gap {
+			wj := &work[j]
+			if j == i || int64(wj.dem) <= gap {
 				continue
 			}
 			var pred engine.Predicate
 			if !backward {
-				estJ := curEst[j]
+				estJ := int64(wj.curEst)
 				if shared {
 					estJ = int64(ctx.LowerBound(state[j].start))
 				}
-				if estJ > a || freeEct[j] <= b {
+				if estJ > a || wj.freeEct <= b {
 					continue
 				}
 				pred = varGE64(state[j].start, a+1)
 			} else {
-				lstJ := curLst[j]
+				lstJ := int64(wj.curLst)
 				if shared {
 					lstJ = int64(ctx.UpperBound(state[j].start))
 				}
-				durJ := int64(state[j].dur)
-				if lstJ+durJ <= b || backFreeEst[j] > a {
+				durJ := int64(wj.dur)
+				if lstJ+durJ <= b || wj.backFreeEst > a {
 					continue
 				}
 				pred = varLE64(state[j].start, b-durJ)
@@ -440,9 +452,9 @@ func (p *TimeTableDisjunctive) sweepPairs(
 				return false, changed
 			}
 			if !backward {
-				curEst[j] = int64(ctx.LowerBound(state[j].start))
+				wj.curEst = ctx.LowerBound(state[j].start)
 			} else {
-				curLst[j] = int64(ctx.UpperBound(state[j].start))
+				wj.curLst = ctx.UpperBound(state[j].start)
 			}
 			changed = true
 		}

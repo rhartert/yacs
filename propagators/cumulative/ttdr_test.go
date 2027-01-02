@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/rhartert/yacs/engine"
 	"github.com/rhartert/yacs/propagators"
@@ -483,6 +484,12 @@ func TestTimeTableDisjunctiveLargeCoverSortFallback(t *testing.T) {
 	}
 }
 
+func TestTimeTableDisjunctiveTaskWorkSize(t *testing.T) {
+	if got := unsafe.Sizeof(ttdrTaskWork{}); got != 64 {
+		t.Fatalf("unsafe.Sizeof(ttdrTaskWork{}) = %d, want 64", got)
+	}
+}
+
 func TestTimeTableDisjunctiveMinGapAndFixedTaskSkip(t *testing.T) {
 	// cap=7, profile height=2 at t=2 and t=5 (minCons=2).
 	// Pushing task i has dem=3 => minGap = 7-3-2 = 2.
@@ -508,8 +515,8 @@ func TestTimeTableDisjunctiveMinGapAndFixedTaskSkip(t *testing.T) {
 		origCheck(p, ctx, pred, reason)
 		if !pred.IsTrueConst() && pred.Domain() == tHeavy.ID && pred.Kind() == engine.PredGE && pred.Value() == 3 {
 			sawPush = true
-			if p.freeDur[0] != 0 || p.freeDur[1] != 0 {
-				t.Fatalf("expected fixed profile tasks to keep freeDur=0, got %d, %d", p.freeDur[0], p.freeDur[1])
+			if slices.Contains(p.unfixed, int32(0)) || slices.Contains(p.unfixed, int32(1)) {
+				t.Fatalf("expected fixed profile tasks excluded from unfixed list, got %v", p.unfixed)
 			}
 			for _, j := range p.pushed {
 				if j == 0 || j == 1 || j == 3 {

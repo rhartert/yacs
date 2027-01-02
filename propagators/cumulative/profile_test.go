@@ -845,3 +845,41 @@ func FuzzSharedProfileGHSAndTTDR(f *testing.F) {
 		}
 	})
 }
+
+func TestProfileMinHeightClosedAbove(t *testing.T) {
+	profile := []profileSeg{
+		{start: math.MinInt64, height: 0},
+		{start: 2, height: 4},
+		{start: 5, height: 2},
+		{start: 8, height: 5},
+		{start: 10, height: 0},
+		{start: math.MaxInt64, height: 0},
+	}
+	tests := []struct {
+		name      string
+		segs      []profileSeg
+		a, b      int64
+		floor     int64
+		wantMin   int64
+		wantAbove bool
+	}{
+		{name: "empty profile", segs: nil, a: 2, b: 3, floor: 0, wantMin: 0, wantAbove: false},
+		{name: "left out of range", segs: profile, a: 1, b: 4, floor: 0, wantMin: 0, wantAbove: false},
+		{name: "right out of range", segs: profile, a: 8, b: 10, floor: 0, wantMin: 0, wantAbove: false},
+		{name: "first segment <= floor", segs: profile, a: 2, b: 4, floor: 4, wantMin: 0, wantAbove: false},
+		{name: "middle segment <= floor", segs: profile, a: 3, b: 9, floor: 2, wantMin: 0, wantAbove: false},
+		{name: "exact floor equality fails", segs: profile, a: 5, b: 7, floor: 2, wantMin: 0, wantAbove: false},
+		{name: "strictly above floor across span", segs: profile, a: 2, b: 9, floor: 1, wantMin: 2, wantAbove: true},
+		{name: "strictly above floor on single segment", segs: profile, a: 8, b: 9, floor: 4, wantMin: 5, wantAbove: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Profile{segs: tc.segs}
+			gotMin, gotAbove := p.minHeightClosedAbove(tc.a, tc.b, tc.floor)
+			if gotMin != tc.wantMin || gotAbove != tc.wantAbove {
+				t.Fatalf("minHeightClosedAbove(%d, %d, %d) = (%d, %v), want (%d, %v)",
+					tc.a, tc.b, tc.floor, gotMin, gotAbove, tc.wantMin, tc.wantAbove)
+			}
+		})
+	}
+}

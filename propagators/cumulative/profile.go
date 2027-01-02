@@ -1194,6 +1194,34 @@ func (p *Profile) minHeightClosed(a, b int64) int64 {
 	return minH
 }
 
+// minHeightClosedAbove returns the exact minimum profile height over [a, b]
+// when it strictly exceeds floor, or (0, false) as soon as any point in [a, b]
+// has height <= floor (requires floor >= 0).
+func (p *Profile) minHeightClosedAbove(a, b, floor int64) (int64, bool) {
+	segs := p.segs
+	if len(segs) < 3 {
+		return 0, false
+	}
+	endIdx := len(segs) - 2
+	if a < segs[1].start || b >= segs[endIdx].start {
+		return 0, false
+	}
+	k := firstSegEndingAfter(segs, a)
+	minH := segs[k].height
+	if minH <= floor {
+		return 0, false
+	}
+	for k++; k < endIdx && segs[k].start <= b; k++ {
+		if segs[k].height < minH {
+			minH = segs[k].height
+			if minH <= floor {
+				return 0, false
+			}
+		}
+	}
+	return minH, true
+}
+
 // buildOverloadReason builds a minimal pointwise conflict explanation at time t
 // where a prefix of mandatory parts covering t already sums above ubCap.
 func (p *Profile) buildOverloadReason(t, ubCap int64) []engine.Predicate {

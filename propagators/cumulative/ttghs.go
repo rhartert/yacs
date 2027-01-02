@@ -16,6 +16,32 @@ const (
 	profileBloatSlack  = 24
 )
 
+const (
+	flagProfHasMP uint8 = 1 << iota
+	flagProfRoot
+	flagConstDem
+)
+
+// taskState packs hot mutable and static per-task fields into a single
+// 64-byte cache line to avoid multi-slice gathers across dirty checks,
+// sorting, filtering, and explanation construction.
+type taskState struct {
+	start     engine.IntVar // 12 bytes
+	dur       int32         // 4 bytes
+	est       int32         // 4 bytes
+	lst       int32         // 4 bytes
+	profLst   int32         // 4 bytes
+	profEst   int32         // 4 bytes
+	profDem   int32         // 4 bytes
+	dem       int32         // 4 bytes
+	mpStamp   uint32        // 4 bytes
+	initLB    int32         // 4 bytes
+	initUB    int32         // 4 bytes
+	initDemLB int32         // 4 bytes
+	flags     uint8         // 1 byte
+	_         [7]byte       // pad to 64 bytes
+}
+
 type deltaEvent struct {
 	time  int64
 	delta int64
@@ -23,14 +49,15 @@ type deltaEvent struct {
 
 type undoDelta struct {
 	taskIdx     int32
-	oldProfLst  int64
-	oldProfEct  int64
-	oldProfDem  int64
+	oldProfLst  int32
+	oldProfEst  int32
+	oldProfDem  int32
+	oldFlags    uint8
+	addedMPTask bool
+	_           [2]byte
 	start       int64
 	end         int64
 	delta       int64
-	oldHasMP    bool
-	addedMPTask bool
 }
 
 // TimeTableGHS enforces the global cumulative constraint
@@ -53,15 +80,10 @@ type undoDelta struct {
 //   - With variable demands, mandatory tasks also tighten [demand_i <= ubCap - effOther]
 //     explained without demand_i's lower bound.
 type TimeTableGHS struct {
-	tasks    []Task
-	capacity engine.IntVar
-
-	// Cached immutable initial bounds for omitting root-entailed predicates
-	// and bounding capacity/demand slack lifting.
-	initStartLB []int64
-	initStartUB []int64
-	initDemLB   []int64
-	initCapUB   int64
+	tasks     []Task
+	state     []taskState
+	capacity  engine.IntVar
+	initCapUB int64
 
 	// Static-model flags computed once in Init.
 	constCap          bool
@@ -74,7 +96,6 @@ type TimeTableGHS struct {
 	scp      []taskTime // sorted by ascending lst
 	ecp      []taskTime // sorted by ascending earliestEnd
 	scpDirty bool
-	mpStamp  []uint32
 	stampGen uint32
 
 	// Generation-stamped per-segment covering-task cache (reset on profile change).
@@ -107,12 +128,6 @@ type TimeTableGHS struct {
 	cachedPeakTime      int64
 	cachedMaxUnfixedDem int64
 
-	// Mandatory-part snapshot matching p.profile (updated only with profileEpoch).
-	profLst   []int64
-	profEct   []int64
-	profDem   []int64
-	profHasMP []bool
-
 	// Tier-2 incremental forward delta-merge and shallow-backtrack undo log.
 	undoLog        []undoDelta
 	undoWatermark  engine.TrailedInt
@@ -121,16 +136,12 @@ type TimeTableGHS struct {
 	profileScratch []profileSeg
 
 	// Reusable per-Propagate scratch buffers (zero steady-state allocations).
-	est         []int64
-	lst         []int64
-	earliestEnd []int64
-	dem         []int64
-	dirtyLB     []int
-	dirtyUB     []int
-	mpTasks     []int
-	profile     []profileSeg // sentinel-framed: [(-∞,0), ..., (end,0), (+∞,0)]
-	coverBuf    []int
-	reasonBuf   []engine.Predicate
+	dirtyLB   []int
+	dirtyUB   []int
+	mpTasks   []int
+	profile   []profileSeg // sentinel-framed: [(-∞,0), ..., (end,0), (+∞,0)]
+	coverBuf  []int
+	reasonBuf []engine.Predicate
 
 	debug *ttDebug // nil in production; set only by tests
 }
@@ -205,18 +216,12 @@ func (p *TimeTableGHS) Init(ctx *engine.InitContext) error {
 	p.initCapUB = int64(ctx.InitUpperBound(p.capacity))
 
 	n := len(p.tasks)
-	p.initStartLB = make([]int64, n)
-	p.initStartUB = make([]int64, n)
-	p.initDemLB = make([]int64, n)
-	p.est = make([]int64, n)
-	p.lst = make([]int64, n)
-	p.earliestEnd = make([]int64, n)
-	p.dem = make([]int64, n)
-
+	p.state = make([]taskState, n)
 	p.constDemands = true
 	p.hasSharedStarts = false
 	p.rootDemandChecked = false
 	p.maxConstDem = 0
+
 	var seenStarts map[engine.DomainID]struct{}
 	if n > 1 {
 		seenStarts = make(map[engine.DomainID]struct{}, n)
@@ -234,23 +239,32 @@ func (p *TimeTableGHS) Init(ctx *engine.InitContext) error {
 				seenStarts[t.Start.ID] = struct{}{}
 			}
 		}
-		if !t.Demand.IsConst() {
+		var flags uint8
+		if t.Demand.IsConst() {
+			flags |= flagConstDem
+		} else {
 			p.constDemands = false
 		}
-		p.initStartLB[i] = int64(ctx.InitLowerBound(t.Start))
-		p.initStartUB[i] = int64(ctx.InitUpperBound(t.Start))
-		initDem := int64(ctx.InitLowerBound(t.Demand))
-		p.initDemLB[i] = initDem
-		p.dem[i] = initDem
-		if initDem > p.maxConstDem {
-			p.maxConstDem = initDem
+		initLB := ctx.InitLowerBound(t.Start)
+		initUB := ctx.InitUpperBound(t.Start)
+		initDem := ctx.InitLowerBound(t.Demand)
+		p.state[i] = taskState{
+			start:     t.Start,
+			dur:       t.Duration,
+			dem:       initDem,
+			initLB:    initLB,
+			initUB:    initUB,
+			initDemLB: initDem,
+			flags:     flags,
+		}
+		if int64(initDem) > p.maxConstDem {
+			p.maxConstDem = int64(initDem)
 		}
 	}
 
 	p.scp = make([]taskTime, 0, n)
 	p.ecp = make([]taskTime, 0, n)
 	p.scpDirty = false
-	p.mpStamp = make([]uint32, n)
 	p.stampGen = 0
 	maxProfCap := 2*n + 3 + profileBloatSlack
 	p.coverCacheStamp = make([]uint32, maxProfCap)
@@ -260,9 +274,10 @@ func (p *TimeTableGHS) Init(ctx *engine.InitContext) error {
 	p.coverCacheGen = 0
 	p.byEST = make([]taskTime, n)
 	p.byLCT = make([]taskTime, n)
-	for i, t := range p.tasks {
-		p.byEST[i] = taskTime{time: p.initStartLB[i], task: int32(i)}
-		p.byLCT[i] = taskTime{time: p.initStartUB[i] + int64(t.Duration), task: int32(i)}
+	for i := range p.state {
+		st := &p.state[i]
+		p.byEST[i] = taskTime{time: int64(st.initLB), task: int32(i)}
+		p.byLCT[i] = taskTime{time: int64(st.initUB) + int64(st.dur), task: int32(i)}
 	}
 	p.nUnfixedEST = engine.NewTrailedInt(ctx.Trail(), n)
 	p.nUnfixedLCT = engine.NewTrailedInt(ctx.Trail(), n)
@@ -273,10 +288,6 @@ func (p *TimeTableGHS) Init(ctx *engine.InitContext) error {
 	p.filterEpoch = engine.NewTrailedUint64(ctx.Trail(), 0)
 	p.lastFilterEpoch = 1
 	p.lastTrailLen = -1
-	p.profLst = make([]int64, n)
-	p.profEct = make([]int64, n)
-	p.profDem = make([]int64, n)
-	p.profHasMP = make([]bool, n)
 	p.undoLog = make([]undoDelta, 0, 32)
 	p.undoWatermark = engine.NewTrailedInt(ctx.Trail(), 0)
 	p.deltaTasks = make([]int, 0, deltaTaskThreshold+1)
@@ -326,9 +337,9 @@ func (p *TimeTableGHS) Propagate(ctx *engine.PropagationContext) bool {
 	if profileValid {
 		if pendingUndo := len(p.undoLog) - p.undoWatermark.Value(); pendingUndo > 0 {
 			if pendingUndo <= undoDeltaThreshold && p.undoProfileDeltas(pendingUndo) {
-				// p.profile, p.mpTasks, and p.prof* rolled back in O(m).
+				// p.profile, p.mpTasks, and prof* rolled back in O(m).
 				// Invalidate lastFilterEpoch without trailing so checkDirtyTasks
-				// refreshes p.est/p.lst/p.dem for all active tasks.
+				// refreshes est/lst/dem for all active tasks.
 				p.nextEpoch++
 				p.lastFilterEpoch = p.nextEpoch
 			} else {
@@ -338,10 +349,7 @@ func (p *TimeTableGHS) Propagate(ctx *engine.PropagationContext) bool {
 	}
 
 	if profileValid {
-		deltaState, ok := p.checkDirtyTasks(ctx, ubCap)
-		if !ok {
-			return false
-		}
+		deltaState, _ := p.checkDirtyTasks(ctx, ubCap)
 		switch deltaState {
 		case dirtyNoMPChange:
 			return p.propagateWithCachedProfile(ctx, ubCap)
@@ -432,6 +440,17 @@ func (p *TimeTableGHS) bumpFilterEpoch() {
 	p.filterEpoch.Set(p.nextEpoch)
 }
 
+func (p *TimeTableGHS) nextStampGen() uint32 {
+	p.stampGen++
+	if p.stampGen == 0 {
+		for i := range p.state {
+			p.state[i].mpStamp = 0
+		}
+		p.stampGen = 1
+	}
+	return p.stampGen
+}
+
 func (p *TimeTableGHS) recordProfileSnapshot(
 	ubCap, maxHeight, peakTime, maxUnfixedDem int64,
 ) {
@@ -455,6 +474,7 @@ const (
 // current branch. It collects up to deltaTaskThreshold tasks with new/extended
 // MPs in p.deltaTasks; when no MP changed, p.dirtyLB and p.dirtyUB hold the
 // tasks whose bounds tightened (or all unfixed tasks if filterEpoch rolled back).
+// It also returns whether filterEpoch matched lastFilterEpoch before any bump.
 func (p *TimeTableGHS) checkDirtyTasks(ctx *engine.PropagationContext, ubCap int64) (dirtyResult, bool) {
 	dirtyLB := p.dirtyLB[:0]
 	dirtyUB := p.dirtyUB[:0]
@@ -473,19 +493,17 @@ func (p *TimeTableGHS) checkDirtyTasks(ctx *engine.PropagationContext, ubCap int
 	}
 
 	if p.constDemands {
-		// With constant demands, tasks already past nUnfixedEST are fixed and
-		// already reflected in p.profile.
+		state := p.state
+		byEST := p.byEST
 		nActive := p.nUnfixedEST.Value()
 		for r := range nActive {
-			i := int(p.byEST[r].task)
-			task := p.tasks[i]
-			curEst := int64(ctx.LowerBound(task.Start))
-			curLst := int64(ctx.UpperBound(task.Start))
-			curEct := curEst + int64(task.Duration)
-			dem := p.profDem[i]
-
-			if dem > 0 && curLst < curEct {
-				if !p.profHasMP[i] || curLst < p.profLst[i] || curEct > p.profEct[i] {
+			i := int(byEST[r].task)
+			st := &state[i]
+			curEst := ctx.LowerBound(st.start)
+			curLst := ctx.UpperBound(st.start)
+			curEct := int64(curEst) + int64(st.dur)
+			if st.profDem > 0 && int64(curLst) < curEct {
+				if st.flags&flagProfHasMP == 0 || curLst < st.profLst || curEst > st.profEst {
 					if len(deltaTasks) >= deltaTaskThreshold {
 						p.dirtyLB = dirtyLB
 						p.dirtyUB = dirtyUB
@@ -494,35 +512,30 @@ func (p *TimeTableGHS) checkDirtyTasks(ctx *engine.PropagationContext, ubCap int
 					}
 					deltaTasks = append(deltaTasks, i)
 					ensureFilterBump()
-					p.est[i] = curEst
-					p.lst[i] = curLst
-					p.earliestEnd[i] = curEct
+					st.est = curEst
+					st.lst = curLst
 					continue
 				}
 			}
-
 			if curEst == curLst {
 				continue
 			}
-
 			if !filterValid {
 				ensureFilterBump()
-				p.est[i] = curEst
-				p.lst[i] = curLst
-				p.earliestEnd[i] = curEct
+				st.est = curEst
+				st.lst = curLst
 				dirtyLB = append(dirtyLB, i)
 				dirtyUB = append(dirtyUB, i)
 				continue
 			}
-			if curEst != p.est[i] {
+			if curEst != st.est {
 				ensureFilterBump()
-				p.est[i] = curEst
-				p.earliestEnd[i] = curEct
+				st.est = curEst
 				dirtyLB = append(dirtyLB, i)
 			}
-			if curLst != p.lst[i] {
+			if curLst != st.lst {
 				ensureFilterBump()
-				p.lst[i] = curLst
+				st.lst = curLst
 				dirtyUB = append(dirtyUB, i)
 			}
 		}
@@ -535,40 +548,37 @@ func (p *TimeTableGHS) checkDirtyTasks(ctx *engine.PropagationContext, ubCap int
 		return dirtySmallMPDelta, true
 	}
 
-	// Variable demands: inspect every task because even fixed tasks can raise Demand.
 	for i, task := range p.tasks {
-		curEst := int64(ctx.LowerBound(task.Start))
-		curLst := int64(ctx.UpperBound(task.Start))
-		curEct := curEst + int64(task.Duration)
-		curDem := int64(ctx.LowerBound(task.Demand))
-
-		if curDem > 0 && curLst < curEct {
-			if !p.profHasMP[i] || curLst < p.profLst[i] || curEct > p.profEct[i] || curDem > p.profDem[i] {
-				if len(deltaTasks) >= deltaTaskThreshold || (!p.rootDemandChecked && curDem > ubCap) {
+		st := &p.state[i]
+		curEst := ctx.LowerBound(st.start)
+		curLst := ctx.UpperBound(st.start)
+		curEct := int64(curEst) + int64(st.dur)
+		curDem := ctx.LowerBound(task.Demand)
+		if curDem > 0 && int64(curLst) < curEct {
+			if st.flags&flagProfHasMP == 0 || curLst < st.profLst || curEst > st.profEst || curDem > st.profDem {
+				if len(deltaTasks) >= deltaTaskThreshold || (!p.rootDemandChecked && int64(curDem) > ubCap) {
 					overflowDelta = true
 					break
 				}
 				deltaTasks = append(deltaTasks, i)
 				ensureFilterBump()
-				p.est[i] = curEst
-				p.lst[i] = curLst
-				p.earliestEnd[i] = curEct
-				p.dem[i] = curDem
-				if curDem > p.cachedMaxUnfixedDem && curEst != curLst {
-					p.cachedMaxUnfixedDem = curDem
+				st.est = curEst
+				st.lst = curLst
+				st.dem = curDem
+				if int64(curDem) > p.cachedMaxUnfixedDem && curEst != curLst {
+					p.cachedMaxUnfixedDem = int64(curDem)
 				}
 				continue
 			}
 		}
-
-		demChanged := !filterValid || curDem != p.dem[i]
+		demChanged := !filterValid || curDem != st.dem
 		if demChanged {
 			ensureFilterBump()
-			p.dem[i] = curDem
-			if curDem > p.cachedMaxUnfixedDem && curEst != curLst {
-				p.cachedMaxUnfixedDem = curDem
+			st.dem = curDem
+			if int64(curDem) > p.cachedMaxUnfixedDem && curEst != curLst {
+				p.cachedMaxUnfixedDem = int64(curDem)
 			}
-			if !p.rootDemandChecked && curDem > ubCap {
+			if !p.rootDemandChecked && int64(curDem) > ubCap {
 				overflowDelta = true
 				break
 			}
@@ -576,15 +586,14 @@ func (p *TimeTableGHS) checkDirtyTasks(ctx *engine.PropagationContext, ubCap int
 		if curEst == curLst {
 			continue
 		}
-		if !filterValid || curEst != p.est[i] || demChanged {
+		if !filterValid || curEst != st.est || demChanged {
 			ensureFilterBump()
-			p.est[i] = curEst
-			p.earliestEnd[i] = curEct
+			st.est = curEst
 			dirtyLB = append(dirtyLB, i)
 		}
-		if !filterValid || curLst != p.lst[i] || demChanged {
+		if !filterValid || curLst != st.lst || demChanged {
 			ensureFilterBump()
-			p.lst[i] = curLst
+			st.lst = curLst
 			dirtyUB = append(dirtyUB, i)
 		}
 	}
@@ -607,16 +616,18 @@ func (p *TimeTableGHS) applyForwardDeltasAndPropagate(ctx *engine.PropagationCon
 	evs := p.deltaEvents[:0]
 
 	for _, i := range p.deltaTasks {
-		curLst := p.lst[i]
-		curEct := p.earliestEnd[i]
-		curDem := p.dem[i]
+		st := &p.state[i]
+		curLst := int64(st.lst)
+		curEct := int64(st.est) + int64(st.dur)
+		curDem := int64(st.dem)
+		oldDem := int64(st.profDem)
 		if p.constDemands {
-			curDem = p.profDem[i]
+			curDem = oldDem
 		}
-		oldHasMP := p.profHasMP[i]
-		oldLst := p.profLst[i]
-		oldEct := p.profEct[i]
-		oldDem := p.profDem[i]
+		oldFlags := st.flags
+		oldHasMP := oldFlags&flagProfHasMP != 0
+		oldLst := int64(st.profLst)
+		oldEct := int64(st.profEst) + int64(st.dur)
 		firstForTask := true
 
 		pushDelta := func(start, end, delta int64) {
@@ -630,14 +641,14 @@ func (p *TimeTableGHS) applyForwardDeltasAndPropagate(ctx *engine.PropagationCon
 			}
 			p.undoLog = append(p.undoLog, undoDelta{
 				taskIdx:     int32(i),
-				oldProfLst:  oldLst,
-				oldProfEct:  oldEct,
-				oldProfDem:  oldDem,
+				oldProfLst:  st.profLst,
+				oldProfEst:  st.profEst,
+				oldProfDem:  st.profDem,
+				oldFlags:    oldFlags,
+				addedMPTask: addedMP,
 				start:       start,
 				end:         end,
 				delta:       delta,
-				oldHasMP:    oldHasMP,
-				addedMPTask: addedMP,
 			})
 			firstForTask = false
 		}
@@ -656,16 +667,20 @@ func (p *TimeTableGHS) applyForwardDeltasAndPropagate(ctx *engine.PropagationCon
 			}
 		}
 
-		p.profHasMP[i] = true
-		p.profLst[i] = curLst
-		p.profEct[i] = curEct
-		p.profDem[i] = curDem
+		st.profLst = st.lst
+		st.profEst = st.est
+		st.profDem = int32(curDem)
+		newFlags := (st.flags | flagProfHasMP) &^ flagProfRoot
+		if st.profLst == st.initUB && st.profEst == st.initLB && st.profDem == st.initDemLB {
+			newFlags |= flagProfRoot
+		}
+		st.flags = newFlags
 	}
 	p.deltaEvents = evs
 
 	if !p.rootDemandChecked {
 		if !p.checkSingleTaskDemands(ctx, ubCap) {
-			// Invalidate profileEpoch match since p.prof*/p.mpTasks were mutated.
+			// Invalidate profileEpoch match since prof*/mpTasks were mutated.
 			p.nextEpoch++
 			p.lastProfileEpoch = p.nextEpoch
 			return false
@@ -753,11 +768,11 @@ func (p *TimeTableGHS) undoProfileDeltas(count int) bool {
 	target := len(p.undoLog) - count
 	for idx := len(p.undoLog) - 1; idx >= target; idx-- {
 		u := p.undoLog[idx]
-		ti := int(u.taskIdx)
-		p.profHasMP[ti] = u.oldHasMP
-		p.profLst[ti] = u.oldProfLst
-		p.profEct[ti] = u.oldProfEct
-		p.profDem[ti] = u.oldProfDem
+		st := &p.state[u.taskIdx]
+		st.profLst = u.oldProfLst
+		st.profEst = u.oldProfEst
+		st.profDem = u.oldProfDem
+		st.flags = (st.flags &^ (flagProfHasMP | flagProfRoot)) | (u.oldFlags & (flagProfHasMP | flagProfRoot))
 		if u.addedMPTask {
 			p.mpTasks = p.mpTasks[:len(p.mpTasks)-1]
 		}
@@ -779,9 +794,6 @@ func (p *TimeTableGHS) undoProfileDeltas(count int) bool {
 	return len(p.profile) <= 2*len(p.mpTasks)+profileBloatSlack
 }
 
-// mergeDeltaEvents linearly merges sorted delta events with sentinel-framed
-// p.profile into p.profileScratch. On early overload abort, p.profile is left
-// unmodified and overloaded=true is returned.
 func (p *TimeTableGHS) mergeDeltaEvents(
 	deltas []deltaEvent,
 	ubCap int64,
@@ -954,8 +966,9 @@ func (p *TimeTableGHS) propagateWithCachedProfile(ctx *engine.PropagationContext
 // since every active task (dur >= 1) executes at t = start_i.
 func (p *TimeTableGHS) checkSingleTaskDemands(ctx *engine.PropagationContext, ubCap int64) bool {
 	lbCap := int64(ctx.LowerBound(p.capacity))
-	for i, task := range p.tasks {
-		dem := p.dem[i]
+	for i := range p.state {
+		st := &p.state[i]
+		dem := int64(st.dem)
 		if dem <= 0 {
 			continue
 		}
@@ -969,8 +982,8 @@ func (p *TimeTableGHS) checkSingleTaskDemands(ctx *engine.PropagationContext, ub
 		}
 		if dem > lbCap {
 			buf := p.reasonBuf[:0]
-			if !task.Demand.IsConst() && dem > p.initDemLB[i] {
-				buf = append(buf, varGE64(task.Demand, dem))
+			if st.flags&flagConstDem == 0 && st.dem > st.initDemLB {
+				buf = append(buf, varGE64(p.tasks[i].Demand, dem))
 			}
 			p.reasonBuf = buf
 			if !p.post(ctx, varGE64(p.capacity, dem), buf) {
@@ -990,41 +1003,38 @@ func (p *TimeTableGHS) buildProfile(ctx *engine.PropagationContext, ubCap int64)
 	p.mpTasks = p.mpTasks[:0]
 	p.profile = p.profile[:0]
 
-	p.stampGen++
-	if p.stampGen == 0 {
-		clear(p.mpStamp)
-		p.stampGen = 1
-	}
-	gen := p.stampGen
-
+	gen := p.nextStampGen()
 	constDem := p.constDemands
-	for i, t := range p.tasks {
-		est := int64(ctx.LowerBound(t.Start))
-		lst := int64(ctx.UpperBound(t.Start))
-		earliestEnd := est + int64(t.Duration)
-		dem := p.dem[i]
+	for i := range p.state {
+		st := &p.state[i]
+		est := ctx.LowerBound(st.start)
+		lst := ctx.UpperBound(st.start)
+		earliestEnd := int64(est) + int64(st.dur)
+		dem := st.dem
 		if !constDem {
-			dem = int64(ctx.LowerBound(t.Demand))
-			p.dem[i] = dem
+			dem = ctx.LowerBound(p.tasks[i].Demand)
+			st.dem = dem
 		}
 
-		p.est[i] = est
-		p.lst[i] = lst
-		p.earliestEnd[i] = earliestEnd
-		p.profLst[i] = lst
-		p.profEct[i] = earliestEnd
-		p.profDem[i] = dem
+		st.est = est
+		st.lst = lst
+		st.profLst = lst
+		st.profEst = est
+		st.profDem = dem
 
-		if est != lst && dem > maxUnfixedDem {
-			maxUnfixedDem = dem
+		if est != lst && int64(dem) > maxUnfixedDem {
+			maxUnfixedDem = int64(dem)
 		}
-		if dem > 0 && lst < earliestEnd {
-			p.profHasMP[i] = true
+		flags := st.flags &^ (flagProfHasMP | flagProfRoot)
+		if dem > 0 && int64(lst) < earliestEnd {
+			flags |= flagProfHasMP
+			if lst == st.initUB && est == st.initLB && dem == st.initDemLB {
+				flags |= flagProfRoot
+			}
 			p.mpTasks = append(p.mpTasks, i)
-			p.mpStamp[i] = gen
-		} else {
-			p.profHasMP[i] = false
+			st.mpStamp = gen
 		}
+		st.flags = flags
 	}
 
 	if len(p.mpTasks) == 0 {
@@ -1047,47 +1057,42 @@ func (p *TimeTableGHS) resetCoverCache() {
 	p.coverCacheData = p.coverCacheData[:0]
 }
 
-// ensureSCPSynced lazily refreshes and sorts p.scp from p.mpTasks / p.profLst
+// ensureSCPSynced lazily refreshes and sorts p.scp from p.mpTasks / profLst
 // when incremental delta-merge or undo marked it dirty.
 func (p *TimeTableGHS) ensureSCPSynced() {
 	if !p.scpDirty {
 		return
 	}
-	p.stampGen++
-	if p.stampGen == 0 {
-		clear(p.mpStamp)
-		p.stampGen = 1
-	}
-	gen := p.stampGen
+	gen := p.nextStampGen()
+	state := p.state
 	for _, idx := range p.mpTasks {
-		p.mpStamp[idx] = gen
+		state[idx].mpStamp = gen
 	}
+	scp := p.scp
 	keep := 0
-	for _, entry := range p.scp {
+	for _, entry := range scp {
 		idx := entry.task
-		if p.mpStamp[idx] == gen {
-			p.scp[keep] = taskTime{time: p.profLst[idx], task: idx}
+		st := &state[idx]
+		if st.mpStamp == gen {
+			scp[keep] = taskTime{time: int64(st.profLst), task: idx}
 			keep++
 		}
 	}
-	p.scp = p.scp[:keep]
-	if len(p.scp) < len(p.mpTasks) {
-		p.stampGen++
-		if p.stampGen == 0 {
-			clear(p.mpStamp)
-			p.stampGen = 1
-		}
-		seenGen := p.stampGen
-		for _, entry := range p.scp {
-			p.mpStamp[entry.task] = seenGen
+	scp = scp[:keep]
+	if len(scp) < len(p.mpTasks) {
+		seenGen := p.nextStampGen()
+		for _, entry := range scp {
+			state[entry.task].mpStamp = seenGen
 		}
 		for _, idx := range p.mpTasks {
-			if p.mpStamp[idx] != seenGen {
-				p.scp = append(p.scp, taskTime{time: p.profLst[idx], task: int32(idx)})
+			st := &state[idx]
+			if st.mpStamp != seenGen {
+				scp = append(scp, taskTime{time: int64(st.profLst), task: int32(idx)})
 			}
 		}
 	}
-	incrementalSortAsc(p.scp)
+	incrementalSortAsc(scp)
+	p.scp = scp
 	p.scpDirty = false
 }
 
@@ -1095,61 +1100,60 @@ func (p *TimeTableGHS) ensureSCPSynced() {
 // (preserving prior relative order), appends new MP tasks, and re-sorts
 // adaptively in O(k) on nearly-sorted updates.
 func (p *TimeTableGHS) syncSortedEndpoints(gen uint32) {
+	state := p.state
+	scp := p.scp
 	keep := 0
-	for _, entry := range p.scp {
+	for _, entry := range scp {
 		idx := entry.task
-		if p.mpStamp[idx] == gen {
-			p.scp[keep] = taskTime{time: p.lst[idx], task: idx}
+		st := &state[idx]
+		if st.mpStamp == gen {
+			scp[keep] = taskTime{time: int64(st.lst), task: idx}
 			keep++
 		}
 	}
-	p.scp = p.scp[:keep]
+	scp = scp[:keep]
 
+	ecp := p.ecp
 	keepE := 0
-	for _, entry := range p.ecp {
+	for _, entry := range ecp {
 		idx := entry.task
-		if p.mpStamp[idx] == gen {
-			p.ecp[keepE] = taskTime{time: p.earliestEnd[idx], task: idx}
+		st := &state[idx]
+		if st.mpStamp == gen {
+			ecp[keepE] = taskTime{time: int64(st.est) + int64(st.dur), task: idx}
 			keepE++
 		}
 	}
-	p.ecp = p.ecp[:keepE]
+	ecp = ecp[:keepE]
 
-	if len(p.ecp) < len(p.mpTasks) {
-		p.stampGen++
-		if p.stampGen == 0 {
-			clear(p.mpStamp)
-			p.stampGen = 1
-		}
-		seenGen := p.stampGen
-		for _, entry := range p.ecp {
-			p.mpStamp[entry.task] = seenGen
+	if len(ecp) < len(p.mpTasks) {
+		seenGen := p.nextStampGen()
+		for _, entry := range ecp {
+			state[entry.task].mpStamp = seenGen
 		}
 		for _, idx := range p.mpTasks {
-			if p.mpStamp[idx] != seenGen {
-				p.ecp = append(p.ecp, taskTime{time: p.earliestEnd[idx], task: int32(idx)})
+			st := &state[idx]
+			if st.mpStamp != seenGen {
+				ecp = append(ecp, taskTime{time: int64(st.est) + int64(st.dur), task: int32(idx)})
 			}
 		}
 	}
-	if len(p.scp) < len(p.mpTasks) {
-		p.stampGen++
-		if p.stampGen == 0 {
-			clear(p.mpStamp)
-			p.stampGen = 1
-		}
-		seenGen := p.stampGen
-		for _, entry := range p.scp {
-			p.mpStamp[entry.task] = seenGen
+	if len(scp) < len(p.mpTasks) {
+		seenGen := p.nextStampGen()
+		for _, entry := range scp {
+			state[entry.task].mpStamp = seenGen
 		}
 		for _, idx := range p.mpTasks {
-			if p.mpStamp[idx] != seenGen {
-				p.scp = append(p.scp, taskTime{time: p.lst[idx], task: int32(idx)})
+			st := &state[idx]
+			if st.mpStamp != seenGen {
+				scp = append(scp, taskTime{time: int64(st.lst), task: int32(idx)})
 			}
 		}
 	}
 
-	incrementalSortAsc(p.scp)
-	incrementalSortAsc(p.ecp)
+	incrementalSortAsc(scp)
+	incrementalSortAsc(ecp)
+	p.scp = scp
+	p.ecp = ecp
 }
 
 // mergeEndpointsIntoProfile performs an O(k) two-list merge of sorted scp and
@@ -1158,6 +1162,7 @@ func (p *TimeTableGHS) mergeEndpointsIntoProfile(ubCap int64, earlyAbort bool) (
 	prof := p.profile[:0]
 	prof = append(prof, profileSeg{start: math.MinInt64, height: 0})
 
+	state := p.state
 	scp, ecp := p.scp, p.ecp
 	si, ei := 0, 0
 	ns, ne := len(scp), len(ecp)
@@ -1173,11 +1178,11 @@ func (p *TimeTableGHS) mergeEndpointsIntoProfile(ubCap int64, earlyAbort bool) (
 		}
 
 		for si < ns && scp[si].time == t {
-			curHeight += p.dem[scp[si].task]
+			curHeight += int64(state[scp[si].task].dem)
 			si++
 		}
 		for ei < ne && ecp[ei].time == t {
-			curHeight -= p.dem[ecp[ei].task]
+			curHeight -= int64(state[ecp[ei].task].dem)
 			ei++
 		}
 
@@ -1211,21 +1216,23 @@ func (p *TimeTableGHS) prepareByEST(ctx *engine.PropagationContext) []taskTime {
 	if n == 0 {
 		return nil
 	}
+	state := p.state
 	fixed := p.fixedScratch[:0]
 	w := 0
 	for r := range n {
 		idx := p.byEST[r].task
-		est := p.est[idx]
-		lst := p.lst[idx]
+		st := &state[idx]
+		est := st.est
+		lst := st.lst
 		if p.hasSharedStarts {
-			est = int64(ctx.LowerBound(p.tasks[idx].Start))
-			lst = int64(ctx.UpperBound(p.tasks[idx].Start))
+			est = ctx.LowerBound(st.start)
+			lst = ctx.UpperBound(st.start)
 		}
 		if est == lst {
-			fixed = append(fixed, taskTime{time: est, task: idx})
+			fixed = append(fixed, taskTime{time: int64(est), task: idx})
 			continue
 		}
-		p.byEST[w] = taskTime{time: est, task: idx}
+		p.byEST[w] = taskTime{time: int64(est), task: idx}
 		w++
 	}
 	if len(fixed) > 0 {
@@ -1245,17 +1252,19 @@ func (p *TimeTableGHS) prepareByLCT(ctx *engine.PropagationContext) []taskTime {
 	if n == 0 {
 		return nil
 	}
+	state := p.state
 	fixed := p.fixedScratch[:0]
 	w := 0
 	for r := range n {
 		idx := p.byLCT[r].task
-		est := p.est[idx]
-		lst := p.lst[idx]
+		st := &state[idx]
+		est := st.est
+		lst := st.lst
 		if p.hasSharedStarts {
-			est = int64(ctx.LowerBound(p.tasks[idx].Start))
-			lst = int64(ctx.UpperBound(p.tasks[idx].Start))
+			est = ctx.LowerBound(st.start)
+			lst = ctx.UpperBound(st.start)
 		}
-		lct := lst + int64(p.tasks[idx].Duration)
+		lct := int64(lst) + int64(st.dur)
 		if est == lst {
 			fixed = append(fixed, taskTime{time: lct, task: idx})
 			continue
@@ -1282,6 +1291,7 @@ func (p *TimeTableGHS) filterLowerBounds(ctx *engine.PropagationContext, maxHeig
 		return true
 	}
 
+	state := p.state
 	prof := p.profile
 	endIdx := len(prof) - 2
 	profileStart := prof[1].start
@@ -1291,17 +1301,17 @@ func (p *TimeTableGHS) filterLowerBounds(ctx *engine.PropagationContext, maxHeig
 
 	for _, entry := range active {
 		i := int(entry.task)
-		dem := p.dem[i]
+		st := &state[i]
+		dem := int64(st.dem)
 		if dem <= 0 || maxHeight+dem <= ubCap {
 			continue
 		}
 
 		est := entry.time
-		task := p.tasks[i]
-		dur := int64(task.Duration)
+		dur := int64(st.dur)
 		if shared {
-			est = int64(ctx.LowerBound(task.Start))
-			if est == int64(ctx.UpperBound(task.Start)) {
+			est = int64(ctx.LowerBound(st.start))
+			if est == int64(ctx.UpperBound(st.start)) {
 				continue
 			}
 			if est < prof[cursor].start {
@@ -1336,24 +1346,26 @@ func (p *TimeTableGHS) filterDirtyLowerBounds(ctx *engine.PropagationContext, ma
 	if len(p.dirtyLB) > 8 {
 		return p.filterLowerBounds(ctx, maxHeight, ubCap, ownMPChanged)
 	}
+	state := p.state
 	prof := p.profile
 	endIdx := len(prof) - 2
 	profileStart := prof[1].start
 	profileEnd := prof[endIdx].start
+	shared := p.hasSharedStarts
 	for _, i := range p.dirtyLB {
-		dem := p.dem[i]
+		st := &state[i]
+		dem := int64(st.dem)
 		if dem <= 0 || maxHeight+dem <= ubCap {
 			continue
 		}
-		task := p.tasks[i]
-		est := p.est[i]
-		if p.hasSharedStarts {
-			est = int64(ctx.LowerBound(task.Start))
-			if est == int64(ctx.UpperBound(task.Start)) {
+		est := int64(st.est)
+		if shared {
+			est = int64(ctx.LowerBound(st.start))
+			if est == int64(ctx.UpperBound(st.start)) {
 				continue
 			}
 		}
-		dur := int64(task.Duration)
+		dur := int64(st.dur)
 		if est >= profileEnd || est+dur <= profileStart {
 			continue
 		}
@@ -1374,13 +1386,14 @@ func (p *TimeTableGHS) filterTaskLBFrom(
 	ownMPChanged *bool,
 ) bool {
 	prof := p.profile
-	task := p.tasks[i]
-	dur := int64(task.Duration)
-	dem := p.dem[i]
+	st := &p.state[i]
+	startVar := st.start
+	dur := int64(st.dur)
+	dem := int64(st.dem)
 	initEst := est
-	oldLst := p.profLst[i]
-	oldEarliestEnd := p.profEct[i]
-	hasMP := p.profHasMP[i]
+	oldLst := int64(st.profLst)
+	oldEarliestEnd := int64(st.profEst) + dur
+	hasMP := st.flags&flagProfHasMP != 0
 
 	for j := startSeg; j < endIdx; j++ {
 		rStart := prof[j].start
@@ -1415,17 +1428,16 @@ func (p *TimeTableGHS) filterTaskLBFrom(
 		lo := min(rEnd-1, est+dur-1)
 		hi := rEnd
 		reason := p.buildTaskFilterReason(i, j, rStart, lo, hi, ubCap, true)
-		if !p.post(ctx, varGE64(task.Start, rEnd), reason) {
+		if !p.post(ctx, varGE64(startVar, rEnd), reason) {
 			return false
 		}
-		est = int64(ctx.LowerBound(task.Start))
-		if (hasMP && est+dur > oldEarliestEnd) || (!hasMP && est+dur > p.lst[i]) {
+		est = int64(ctx.LowerBound(startVar))
+		if (hasMP && est+dur > oldEarliestEnd) || (!hasMP && est+dur > int64(st.lst)) {
 			*ownMPChanged = true
 		}
 	}
 	if est != initEst {
-		p.est[i] = est
-		p.earliestEnd[i] = est + dur
+		st.est = int32(est)
 	}
 	return true
 }
@@ -1439,6 +1451,7 @@ func (p *TimeTableGHS) filterUpperBounds(ctx *engine.PropagationContext, maxHeig
 		return true
 	}
 
+	state := p.state
 	prof := p.profile
 	endIdx := len(prof) - 2
 	profileStart := prof[1].start
@@ -1448,19 +1461,19 @@ func (p *TimeTableGHS) filterUpperBounds(ctx *engine.PropagationContext, maxHeig
 
 	for _, entry := range active {
 		i := int(entry.task)
-		dem := p.dem[i]
+		st := &state[i]
+		dem := int64(st.dem)
 		if dem <= 0 || maxHeight+dem <= ubCap {
 			continue
 		}
 
-		task := p.tasks[i]
-		dur := int64(task.Duration)
+		dur := int64(st.dur)
 		lct := entry.time
 		lst := lct - dur
 		if shared {
-			lst = int64(ctx.UpperBound(task.Start))
+			lst = int64(ctx.UpperBound(st.start))
 			lct = lst + dur
-			if int64(ctx.LowerBound(task.Start)) == lst {
+			if int64(ctx.LowerBound(st.start)) == lst {
 				continue
 			}
 			if lct > prof[cursor+1].start {
@@ -1495,23 +1508,25 @@ func (p *TimeTableGHS) filterDirtyUpperBounds(ctx *engine.PropagationContext, ma
 	if len(p.dirtyUB) > 8 {
 		return p.filterUpperBounds(ctx, maxHeight, ubCap, ownMPChanged)
 	}
+	state := p.state
 	prof := p.profile
 	profileStart := prof[1].start
 	profileEnd := prof[len(prof)-2].start
+	shared := p.hasSharedStarts
 	for _, i := range p.dirtyUB {
-		dem := p.dem[i]
+		st := &state[i]
+		dem := int64(st.dem)
 		if dem <= 0 || maxHeight+dem <= ubCap {
 			continue
 		}
-		task := p.tasks[i]
-		lst := p.lst[i]
-		if p.hasSharedStarts {
-			lst = int64(ctx.UpperBound(task.Start))
-			if int64(ctx.LowerBound(task.Start)) == lst {
+		lst := int64(st.lst)
+		if shared {
+			lst = int64(ctx.UpperBound(st.start))
+			if int64(ctx.LowerBound(st.start)) == lst {
 				continue
 			}
 		}
-		dur := int64(task.Duration)
+		dur := int64(st.dur)
 		if lst+dur <= profileStart || lst >= profileEnd {
 			continue
 		}
@@ -1535,13 +1550,14 @@ func (p *TimeTableGHS) filterTaskUBFrom(
 	ownMPChanged *bool,
 ) bool {
 	prof := p.profile
-	task := p.tasks[i]
-	dur := int64(task.Duration)
-	dem := p.dem[i]
+	st := &p.state[i]
+	startVar := st.start
+	dur := int64(st.dur)
+	dem := int64(st.dem)
 	initLst := lst
-	oldLst := p.profLst[i]
-	oldEarliestEnd := p.profEct[i]
-	hasMP := p.profHasMP[i]
+	oldLst := int64(st.profLst)
+	oldEarliestEnd := int64(st.profEst) + dur
+	hasMP := st.flags&flagProfHasMP != 0
 
 	for j := startSeg; j >= 1; j-- {
 		rEnd := prof[j+1].start
@@ -1575,16 +1591,16 @@ func (p *TimeTableGHS) filterTaskUBFrom(
 		lo := rStart
 		hi := max(rStart, lst) + 1
 		reason := p.buildTaskFilterReason(i, j, rStart, lo, hi, ubCap, false)
-		if !p.post(ctx, varLE64(task.Start, rStart-dur), reason) {
+		if !p.post(ctx, varLE64(startVar, rStart-dur), reason) {
 			return false
 		}
-		lst = int64(ctx.UpperBound(task.Start))
-		if (hasMP && lst < oldLst) || (!hasMP && lst < p.earliestEnd[i]) {
+		lst = int64(ctx.UpperBound(startVar))
+		if (hasMP && lst < oldLst) || (!hasMP && lst < int64(st.est)+dur) {
 			*ownMPChanged = true
 		}
 	}
 	if lst != initLst {
-		p.lst[i] = lst
+		st.lst = int32(lst)
 	}
 	return true
 }
@@ -1597,20 +1613,22 @@ func (p *TimeTableGHS) filterMandatoryDemands(
 	maxHeight, ubCap int64,
 	ownChanged *bool,
 ) bool {
+	state := p.state
 	prof := p.profile
 	endIdx := len(prof) - 2
 	for _, i := range p.mpTasks {
-		task := p.tasks[i]
-		if task.Demand.IsConst() {
+		st := &state[i]
+		if st.flags&flagConstDem != 0 {
 			continue
 		}
-		lbDem := p.profDem[i]
+		task := p.tasks[i]
+		lbDem := int64(st.profDem)
 		ubDem := int64(ctx.UpperBound(task.Demand))
 		if ubDem <= lbDem || maxHeight-lbDem+ubDem <= ubCap {
 			continue
 		}
-		mpStart := p.profLst[i]
-		mpEnd := p.profEct[i]
+		mpStart := int64(st.profLst)
+		mpEnd := int64(st.profEst) + int64(st.dur)
 		k := firstSegEndingAfter(prof, mpStart)
 		for j := k; j < endIdx; j++ {
 			rStart := prof[j].start
@@ -1657,13 +1675,13 @@ func (p *TimeTableGHS) buildMandatoryDemandReason(taskIdx, segIdx int, segStart,
 	buf := p.reasonBuf[:0]
 	buf, slack = p.appendLiftedCapacity(buf, ubCap, slack)
 	if effOther > 0 {
-		task := p.tasks[taskIdx]
-		if t < p.initStartUB[taskIdx] {
-			buf = append(buf, varLE64(task.Start, t))
+		st := &p.state[taskIdx]
+		if t < int64(st.initUB) {
+			buf = append(buf, varLE64(st.start, t))
 		}
-		liftedStart := t - int64(task.Duration) + 1
-		if liftedStart > p.initStartLB[taskIdx] {
-			buf = append(buf, varGE64(task.Start, liftedStart))
+		liftedStart := t - int64(st.dur) + 1
+		if liftedStart > int64(st.initLB) {
+			buf = append(buf, varGE64(st.start, liftedStart))
 		}
 		buf = p.appendCoveringTasks(buf, cover, t, t+1, slack)
 	}
@@ -1688,13 +1706,15 @@ func (p *TimeTableGHS) buildOverloadReason(t, ubCap int64) []engine.Predicate {
 // covering peakTime.
 func (p *TimeTableGHS) buildPeakReason(peakTime int64) []engine.Predicate {
 	p.ensureSCPSynced()
+	state := p.state
 	cover := p.coverBuf[:0]
 	for _, entry := range p.scp {
 		if entry.time > peakTime {
 			break
 		}
 		j := int(entry.task)
-		if peakTime < p.profEct[j] {
+		st := &state[j]
+		if peakTime < int64(st.profEst)+int64(st.dur) {
 			cover = append(cover, j)
 		}
 	}
@@ -1711,19 +1731,19 @@ func (p *TimeTableGHS) buildPeakReason(peakTime int64) []engine.Predicate {
 // [start_i <= lo - dur_i] otherwise) using task i's lifted bound plus a minimal
 // subset of other tasks covering all of [lo, hi) whose demands with task i exceed ubCap.
 func (p *TimeTableGHS) buildTaskFilterReason(taskIdx, segIdx int, segStart, lo, hi, ubCap int64, filterLB bool) []engine.Predicate {
-	demI := p.dem[taskIdx]
+	st := &p.state[taskIdx]
+	demI := int64(st.dem)
 	cover, sumOther := p.collectCoveringSubsetCached(taskIdx, segIdx, segStart, ubCap-demI)
 	slack := sumOther + demI - ubCap - 1
 
 	buf := p.reasonBuf[:0]
-	task := p.tasks[taskIdx]
 	if filterLB {
-		liftedStart := lo - int64(task.Duration) + 1
-		if liftedStart > p.initStartLB[taskIdx] {
-			buf = append(buf, varGE64(task.Start, liftedStart))
+		liftedStart := lo - int64(st.dur) + 1
+		if liftedStart > int64(st.initLB) {
+			buf = append(buf, varGE64(st.start, liftedStart))
 		}
-	} else if hi-1 < p.initStartUB[taskIdx] {
-		buf = append(buf, varLE64(task.Start, hi-1))
+	} else if hi-1 < int64(st.initUB) {
+		buf = append(buf, varLE64(st.start, hi-1))
 	}
 
 	buf, slack = p.appendLiftedCapacity(buf, ubCap, slack)
@@ -1740,6 +1760,7 @@ func (p *TimeTableGHS) collectCoveringSubsetCached(excludeIdx, segIdx int, segSt
 	if segIdx < 0 || segIdx >= len(p.coverCacheStamp) {
 		return p.collectCoveringSubset(excludeIdx, segStart, threshold)
 	}
+	state := p.state
 	if p.coverCacheStamp[segIdx] != p.coverCacheGen {
 		p.ensureSCPSynced()
 		off := len(p.coverCacheData)
@@ -1748,7 +1769,8 @@ func (p *TimeTableGHS) collectCoveringSubsetCached(excludeIdx, segIdx int, segSt
 				break
 			}
 			j := entry.task
-			if segStart < p.profEct[j] {
+			st := &state[j]
+			if segStart < int64(st.profEst)+int64(st.dur) {
 				p.coverCacheData = append(p.coverCacheData, j)
 			}
 		}
@@ -1769,7 +1791,7 @@ func (p *TimeTableGHS) collectCoveringSubsetCached(excludeIdx, segIdx int, segSt
 			continue
 		}
 		cover = append(cover, j)
-		acc += p.profDem[j]
+		acc += int64(state[j].profDem)
 		if acc > threshold {
 			break
 		}
@@ -1783,6 +1805,7 @@ func (p *TimeTableGHS) collectCoveringSubsetCached(excludeIdx, segIdx int, segSt
 // threshold, preferring root-entailed tasks and larger demands first.
 func (p *TimeTableGHS) collectCoveringSubset(excludeIdx int, t, threshold int64) ([]int, int64) {
 	p.ensureSCPSynced()
+	state := p.state
 	startLen := len(p.coverCacheData)
 	for _, entry := range p.scp {
 		if entry.time > t {
@@ -1792,7 +1815,8 @@ func (p *TimeTableGHS) collectCoveringSubset(excludeIdx int, t, threshold int64)
 		if int(j) == excludeIdx {
 			continue
 		}
-		if t < p.profEct[j] {
+		st := &state[j]
+		if t < int64(st.profEst)+int64(st.dur) {
 			p.coverCacheData = append(p.coverCacheData, j)
 		}
 	}
@@ -1804,7 +1828,7 @@ func (p *TimeTableGHS) collectCoveringSubset(excludeIdx int, t, threshold int64)
 	for _, j32 := range all {
 		j := int(j32)
 		cover = append(cover, j)
-		acc += p.profDem[j]
+		acc += int64(state[j].profDem)
 		if acc > threshold {
 			break
 		}
@@ -1814,28 +1838,25 @@ func (p *TimeTableGHS) collectCoveringSubset(excludeIdx int, t, threshold int64)
 	return cover, acc
 }
 
-func (p *TimeTableGHS) isRootEntailedMP(j int) bool {
-	return p.profLst[j] == p.initStartUB[j] &&
-		p.profEct[j] == p.initStartLB[j]+int64(p.tasks[j].Duration) &&
-		p.profDem[j] == p.initDemLB[j]
-}
-
 // sortCoveringTasks insertion-sorts covering task indices so root-entailed
 // mandatory parts come first, then higher demand, then smaller task index.
 func (p *TimeTableGHS) sortCoveringTasks(tasks []int32) {
+	state := p.state
 	for i := 1; i < len(tasks); i++ {
 		key := tasks[i]
-		keyRoot := p.isRootEntailedMP(int(key))
-		keyDem := p.profDem[key]
+		keySt := &state[key]
+		keyRoot := keySt.flags&flagProfRoot != 0
+		keyDem := keySt.profDem
 		j := i - 1
 		for j >= 0 {
 			cur := tasks[j]
-			curRoot := p.isRootEntailedMP(int(cur))
+			curSt := &state[cur]
+			curRoot := curSt.flags&flagProfRoot != 0
 			if curRoot && !keyRoot {
 				break
 			}
 			if curRoot == keyRoot {
-				curDem := p.profDem[cur]
+				curDem := curSt.profDem
 				if curDem > keyDem || (curDem == keyDem && cur < key) {
 					break
 				}
@@ -1851,7 +1872,7 @@ func (p *TimeTableGHS) appendLiftedCapacity(
 	buf []engine.Predicate,
 	ubCap, slack int64,
 ) ([]engine.Predicate, int64) {
-	if p.capacity.IsConst() {
+	if p.constCap {
 		return buf, slack
 	}
 	capBound := ubCap
@@ -1871,12 +1892,12 @@ func (p *TimeTableGHS) appendLiftedDemand(
 	idx int,
 	slack int64,
 ) ([]engine.Predicate, int64) {
-	task := p.tasks[idx]
-	if task.Demand.IsConst() {
+	st := &p.state[idx]
+	if st.flags&flagConstDem != 0 {
 		return buf, slack
 	}
-	lifted := p.dem[idx]
-	initLB := p.initDemLB[idx]
+	lifted := int64(st.dem)
+	initLB := int64(st.initDemLB)
 	if slack > 0 && lifted > initLB {
 		// Keep lifted demand >= 1 so the task remains strictly contributing.
 		maxRelax := min(lifted-initLB, lifted-1)
@@ -1885,7 +1906,7 @@ func (p *TimeTableGHS) appendLiftedDemand(
 		slack -= relax
 	}
 	if lifted > initLB {
-		buf = append(buf, varGE64(task.Demand, lifted))
+		buf = append(buf, varGE64(p.tasks[idx].Demand, lifted))
 	}
 	return buf, slack
 }
@@ -1897,16 +1918,20 @@ func (p *TimeTableGHS) appendCoveringTasks(
 	cover []int,
 	lo, hi, slack int64,
 ) []engine.Predicate {
+	state := p.state
+	constDem := p.constDemands
 	for _, j := range cover {
-		tj := p.tasks[j]
-		if lo < p.initStartUB[j] {
-			buf = append(buf, varLE64(tj.Start, lo))
+		st := &state[j]
+		if lo < int64(st.initUB) {
+			buf = append(buf, varLE64(st.start, lo))
 		}
-		liftedStart := hi - int64(tj.Duration)
-		if liftedStart > p.initStartLB[j] {
-			buf = append(buf, varGE64(tj.Start, liftedStart))
+		liftedStart := hi - int64(st.dur)
+		if liftedStart > int64(st.initLB) {
+			buf = append(buf, varGE64(st.start, liftedStart))
 		}
-		buf, slack = p.appendLiftedDemand(buf, j, slack)
+		if !constDem {
+			buf, slack = p.appendLiftedDemand(buf, j, slack)
+		}
 	}
 	return buf
 }

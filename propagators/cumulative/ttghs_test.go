@@ -574,7 +574,7 @@ func referenceBuildProfile(p *TimeTableGHS, ctx *engine.PropagationContext) (rec
 		delta int64
 	}
 	var evs []ev
-	for _, task := range p.tasks {
+	for _, task := range p.prof.tasks {
 		est := int64(ctx.LowerBound(task.Start))
 		lst := int64(ctx.UpperBound(task.Start))
 		earliestEnd := est + int64(task.Duration)
@@ -614,16 +614,17 @@ func referenceBuildProfile(p *TimeTableGHS, ctx *engine.PropagationContext) (rec
 }
 
 func extractGotProfileRects(p *TimeTableGHS) []refRect {
-	if len(p.profile) < 3 {
+	segs := p.prof.segs
+	if len(segs) < 3 {
 		return nil
 	}
-	out := make([]refRect, 0, len(p.profile))
-	for k := 1; k < len(p.profile)-2; k++ {
-		if p.profile[k].height > 0 {
+	out := make([]refRect, 0, len(segs))
+	for k := 1; k < len(segs)-2; k++ {
+		if segs[k].height > 0 {
 			out = append(out, refRect{
-				start:  p.profile[k].start,
-				end:    p.profile[k+1].start,
-				height: p.profile[k].height,
+				start:  segs[k].start,
+				end:    segs[k+1].start,
+				height: segs[k].height,
 			})
 		}
 	}
@@ -636,7 +637,7 @@ func attachTimeTableVerifier(t *testing.T, p *TimeTableGHS) {
 		checkProfile: func(p *TimeTableGHS, ctx *engine.PropagationContext, maxHeight, peakTime int64) {
 			wantRects, wantMax, _ := referenceBuildProfile(p, ctx)
 			gotRects := extractGotProfileRects(p)
-			ubCap := int64(ctx.UpperBound(p.capacity))
+			ubCap := int64(ctx.UpperBound(p.prof.capacity))
 
 			if wantMax > ubCap {
 				// Early overload abort is valid as long as maxHeight > ubCap and
@@ -714,18 +715,18 @@ func attachTimeTableVerifier(t *testing.T, p *TimeTableGHS) {
 
 			// Every currently unfixed task must still reside in the active prefixes
 			// of byEST and byLCT (reversible sparse-set invariant).
-			inEST := make([]bool, len(p.tasks))
-			for _, e := range p.byEST[:p.nUnfixedEST.Value()] {
+			inEST := make([]bool, len(p.prof.tasks))
+			for _, e := range p.prof.byEST[:p.prof.nUnfixedEST.Value()] {
 				inEST[e.task] = true
 			}
-			inLCT := make([]bool, len(p.tasks))
+			inLCT := make([]bool, len(p.prof.tasks))
 			for _, e := range p.byLCT[:p.nUnfixedLCT.Value()] {
 				inLCT[e.task] = true
 			}
-			for i, task := range p.tasks {
+			for i, task := range p.prof.tasks {
 				if ctx.LowerBound(task.Start) < ctx.UpperBound(task.Start) {
 					if !inEST[i] {
-						t.Fatalf("unfixed task %d missing from byEST[0:%d]", i, p.nUnfixedEST.Value())
+						t.Fatalf("unfixed task %d missing from byEST[0:%d]", i, p.prof.nUnfixedEST.Value())
 					}
 					if !inLCT[i] {
 						t.Fatalf("unfixed task %d missing from byLCT[0:%d]", i, p.nUnfixedLCT.Value())
@@ -836,7 +837,7 @@ func verifyReasonEntailedAndSound(
 		}
 	}
 	// Posting capacity >= 0 with nil reason is unconditionally valid by constraint definition.
-	if !isConflict && len(reason) == 0 && pred == varGE64(p.capacity, 0) {
+	if !isConflict && len(reason) == 0 && pred == varGE64(p.prof.capacity, 0) {
 		return
 	}
 
@@ -853,7 +854,7 @@ func verifyReasonEntailedAndSound(
 		}
 	}
 
-	_, ubCap := relaxedVarBounds(domLB, domUB, ctx, p.capacity)
+	_, ubCap := relaxedVarBounds(domLB, domUB, ctx, p.prof.capacity)
 	if ubCap < 0 {
 		return
 	}
@@ -864,7 +865,7 @@ func verifyReasonEntailedAndSound(
 	}
 	checkMPOverload := func(excludeIdx int, extraCap int64) bool {
 		var evs []mpEv
-		for j, task := range p.tasks {
+		for j, task := range p.prof.tasks {
 			if j == excludeIdx {
 				continue
 			}
@@ -904,7 +905,7 @@ func verifyReasonEntailedAndSound(
 		return false
 	}
 
-	for _, task := range p.tasks {
+	for _, task := range p.prof.tasks {
 		demLB, _ := relaxedVarBounds(domLB, domUB, ctx, task.Demand)
 		if demLB > ubCap {
 			return // single-task overload implied by reason (+ !pred)
@@ -919,7 +920,7 @@ func verifyReasonEntailedAndSound(
 	// in [estR, lstR] overlaps some overloaded segment of the other tasks'
 	// relaxed MP profile (even when task i itself has no mandatory part).
 	if !isConflict {
-		for i, task := range p.tasks {
+		for i, task := range p.prof.tasks {
 			if task.Start.IsConst() || task.Start.ID != pred.Domain() {
 				continue
 			}
@@ -930,7 +931,7 @@ func verifyReasonEntailedAndSound(
 			estR, lstR := relaxedVarBounds(domLB, domUB, ctx, task.Start)
 			dur := int64(task.Duration)
 			var evs []mpEv
-			for j, other := range p.tasks {
+			for j, other := range p.prof.tasks {
 				if j == i {
 					continue
 				}

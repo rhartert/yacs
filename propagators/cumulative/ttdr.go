@@ -246,7 +246,6 @@ func (p *TimeTableDisjunctive) preparePassCoords(ctx *engine.PropagationContext)
 		st := &state[i]
 		dem := int64(st.dem)
 		if dem <= 0 {
-			p.hasMP[i] = false
 			p.freeDur[i] = 0
 			continue
 		}
@@ -257,19 +256,28 @@ func (p *TimeTableDisjunctive) preparePassCoords(ctx *engine.PropagationContext)
 			est = int64(ctx.LowerBound(st.start))
 			lst = int64(ctx.UpperBound(st.start))
 		}
+		// Fixed tasks have freeDur == 0 (since dur >= 1 implies lst < est+dur)
+		// and are skipped by all consumers of curEst/curLst/hasMP/moi*/freeEct.
+		if lst <= est {
+			p.freeDur[i] = 0
+			continue
+		}
 		earliestEnd := est + dur
 		p.curEst[i] = est
 		p.curLst[i] = lst
 
+		var freeDur int64
 		if lst < earliestEnd {
 			p.hasMP[i] = true
-			p.freeDur[i] = lst - est
+			freeDur = lst - est
+			p.freeDur[i] = freeDur
 			p.freeEct[i] = lst
 			p.backFreeEst[i] = earliestEnd
 			p.moiA[i] = lst - 1
 			p.moiB[i] = earliestEnd
 		} else {
 			p.hasMP[i] = false
+			freeDur = dur
 			p.freeDur[i] = dur
 			p.freeEct[i] = earliestEnd
 			p.backFreeEst[i] = lst
@@ -277,14 +285,12 @@ func (p *TimeTableDisjunctive) preparePassCoords(ctx *engine.PropagationContext)
 			p.moiB[i] = lst
 		}
 
-		if p.freeDur[i] > 0 {
-			nUnfixed++
-			if p.freeDur[i] > maxFreeDur {
-				maxFreeDur = p.freeDur[i]
-			}
-			if dem > maxDem {
-				maxDem = dem
-			}
+		nUnfixed++
+		if freeDur > maxFreeDur {
+			maxFreeDur = freeDur
+		}
+		if dem > maxDem {
+			maxDem = dem
 		}
 	}
 	return nUnfixed, maxFreeDur, maxDem
@@ -293,6 +299,7 @@ func (p *TimeTableDisjunctive) preparePassCoords(ctx *engine.PropagationContext)
 type ttdrPushBounds struct {
 	maxMoiA int64
 	minMoiB int64
+	minGap  int64
 }
 
 // selectPushingCandidates filters tasks whose mandatory overlapping interval
@@ -307,6 +314,7 @@ func (p *TimeTableDisjunctive) selectPushingCandidates(
 	bounds := ttdrPushBounds{
 		maxMoiA: math.MinInt64,
 		minMoiB: math.MaxInt64,
+		minGap:  math.MaxInt64,
 	}
 
 	for i := range state {
@@ -339,6 +347,9 @@ func (p *TimeTableDisjunctive) selectPushingCandidates(
 			if moiB < bounds.minMoiB {
 				bounds.minMoiB = moiB
 			}
+			if gap := ubCap - dem - minCons; gap < bounds.minGap {
+				bounds.minGap = gap
+			}
 		}
 	}
 	p.pushing = pushing
@@ -348,9 +359,10 @@ func (p *TimeTableDisjunctive) selectPushingCandidates(
 func (p *TimeTableDisjunctive) selectPushed(bounds ttdrPushBounds, backward bool) (maxPushedDem int64, ok bool) {
 	state := p.prof.state
 	pushed := p.pushed[:0]
+	minGap := bounds.minGap
 	for j := range state {
 		demJ := int64(state[j].dem)
-		if demJ <= 0 || p.freeDur[j] <= 0 {
+		if demJ <= 0 || demJ <= minGap || p.freeDur[j] <= 0 {
 			continue
 		}
 		var hit bool

@@ -70,10 +70,13 @@ type TimeTableDisjunctive struct {
 
 	// Sentinel-framed mandatory-part profile for the active pass:
 	// [(-∞,0), (t0,h0>0), ..., (end,0), (+∞,0)].
-	mpTasks []int
-	scp     []taskTime
-	ecp     []taskTime
-	profile []profileSeg
+	// scpDirty is true when the mirrored pass reused a reversed forward profile
+	// without rebuilding p.scp; explanations rebuild p.scp lazily on first push.
+	mpTasks  []int
+	scp      []taskTime
+	ecp      []taskTime
+	profile  []profileSeg
+	scpDirty bool
 
 	// Reusable Algorithm 3 candidate buffers.
 	pushing []ttdrCandidate
@@ -242,11 +245,16 @@ func (p *TimeTableDisjunctive) Propagate(ctx *engine.PropagationContext) bool {
 	if !p.checkSingleTaskDemands(ctx, ubCap) {
 		return false
 	}
-	if !p.runPass(ctx, ubCap, false) {
+	ok, changed := p.runPass(ctx, ubCap, false)
+	if !ok {
 		return false
 	}
+	if !changed {
+		return p.runMirroredReused(ctx, ubCap)
+	}
 	p.snapshotTasks(ctx)
-	return p.runPass(ctx, ubCap, true)
+	ok, _ = p.runPass(ctx, ubCap, true)
+	return ok
 }
 
 func (p *TimeTableDisjunctive) snapshotTasks(ctx *engine.PropagationContext) {
@@ -293,22 +301,46 @@ func (p *TimeTableDisjunctive) checkSingleTaskDemands(ctx *engine.PropagationCon
 
 // runPass executes one TTDR pass in original coordinates (mirror == false,
 // tightening lower bounds) or time-mirrored coordinates s' = -s - dur
-// (mirror == true, tightening upper bounds).
-func (p *TimeTableDisjunctive) runPass(ctx *engine.PropagationContext, ubCap int64, mirror bool) bool {
+// (mirror == true, tightening upper bounds), reporting whether it posted any
+// bound tightening.
+func (p *TimeTableDisjunctive) runPass(ctx *engine.PropagationContext, ubCap int64, mirror bool) (ok, changed bool) {
 	nUnfixed, maxFreeDur, maxDem := p.preparePassCoords(mirror)
-	if !p.checkMandatoryProfile(ctx, ubCap, mirror) {
-		return false
+	ok, peakPosted := p.checkMandatoryProfile(ctx, ubCap, mirror)
+	if !ok {
+		return false, false
 	}
+	if nUnfixed < 2 {
+		return true, peakPosted
+	}
+	ok, pushed := p.sweepCandidates(ctx, ubCap, maxFreeDur, maxDem, mirror)
+	return ok, peakPosted || pushed
+}
+
+// runMirroredReused runs the mirrored UB pass directly from the unchanged
+// forward snapshot and reversed mandatory-part profile, avoiding a redundant
+// snapshot, endpoint sort, and profile rebuild when the forward pass posted
+// nothing.
+func (p *TimeTableDisjunctive) runMirroredReused(ctx *engine.PropagationContext, ubCap int64) bool {
+	nUnfixed, maxFreeDur, maxDem := p.prepareMirroredReuse()
 	if nUnfixed < 2 {
 		return true
 	}
-	maxPushEct, minPushMoiB, ok := p.selectPushingCandidates(ubCap, maxFreeDur, maxDem)
-	if !ok {
-		return true
+	ok, _ := p.sweepCandidates(ctx, ubCap, maxFreeDur, maxDem, true)
+	return ok
+}
+
+func (p *TimeTableDisjunctive) sweepCandidates(
+	ctx *engine.PropagationContext,
+	ubCap, maxFreeDur, maxDem int64,
+	mirror bool,
+) (ok, changed bool) {
+	maxPushEct, minPushMoiB, hasPushing := p.selectPushingCandidates(ubCap, maxFreeDur, maxDem)
+	if !hasPushing {
+		return true, false
 	}
-	maxPushedDem, ok := p.selectPushedCandidates(maxPushEct, minPushMoiB)
-	if !ok {
-		return true
+	maxPushedDem, hasPushed := p.selectPushedCandidates(maxPushEct, minPushMoiB)
+	if !hasPushed {
+		return true, false
 	}
 	return p.sweepDisjunctivePairs(ctx, ubCap, maxPushedDem, mirror)
 }
@@ -365,25 +397,77 @@ func (p *TimeTableDisjunctive) preparePassCoords(mirror bool) (nUnfixed int, max
 	return nUnfixed, maxFreeDur, maxDem
 }
 
-func (p *TimeTableDisjunctive) checkMandatoryProfile(ctx *engine.PropagationContext, ubCap int64, mirror bool) bool {
+// prepareMirroredReuse populates mirrored working coordinates from the
+// unchanged forward snapshot and reverses p.profile in place. When the profile
+// is non-empty, scpDirty defers rebuilding p.scp until a mirrored push occurs.
+func (p *TimeTableDisjunctive) prepareMirroredReuse() (nUnfixed int, maxFreeDur, maxDem int64) {
+	for i, t := range p.tasks {
+		dem := p.dem[i]
+		if dem <= 0 {
+			p.wHasMP[i] = false
+			p.wFreeDur[i] = 0
+			continue
+		}
+		dur := int64(t.Duration)
+		wEst := mirrorStart(p.lst[i], dur)
+		wLst := mirrorStart(p.est[i], dur)
+		wEct := wEst + dur
+		p.wEst[i] = wEst
+		p.wLst[i] = wLst
+		p.wEct[i] = wEct
+
+		if wLst < wEct {
+			p.wHasMP[i] = true
+			p.wFreeDur[i] = wLst - wEst
+			p.wFreeEct[i] = wLst
+			p.wMoiA[i] = wLst - 1
+			p.wMoiB[i] = wEct
+		} else {
+			p.wHasMP[i] = false
+			p.wFreeDur[i] = dur
+			p.wFreeEct[i] = wEct
+			p.wMoiA[i] = wEct - 1
+			p.wMoiB[i] = wLst
+		}
+
+		if p.wFreeDur[i] > 0 {
+			nUnfixed++
+			if p.wFreeDur[i] > maxFreeDur {
+				maxFreeDur = p.wFreeDur[i]
+			}
+			if dem > maxDem {
+				maxDem = dem
+			}
+		}
+	}
+	if len(p.profile) >= 3 {
+		reverseProfile(p.profile)
+		p.scpDirty = true
+	}
+	return nUnfixed, maxFreeDur, maxDem
+}
+
+func (p *TimeTableDisjunctive) checkMandatoryProfile(ctx *engine.PropagationContext, ubCap int64, mirror bool) (ok, changed bool) {
+	p.scpDirty = false
 	if len(p.mpTasks) == 0 {
 		p.profile = p.profile[:0]
-		return true
+		return true, false
 	}
 	incrementalSortAsc(p.scp)
 	incrementalSortAsc(p.ecp)
 	maxHeight, peakTime := p.buildProfile()
 	if maxHeight > ubCap {
 		reason := p.buildOverloadReason(peakTime, ubCap, mirror)
-		return p.conflict(ctx, reason)
+		return p.conflict(ctx, reason), false
 	}
 	if maxHeight > int64(ctx.LowerBound(p.capacity)) {
 		reason := p.buildPeakReason(peakTime, mirror)
 		if !p.post(ctx, varGE64(p.capacity, maxHeight), reason) {
-			return false
+			return false, false
 		}
+		return true, true
 	}
-	return true
+	return true, false
 }
 
 // selectPushingCandidates filters tasks whose mandatory overlapping interval
@@ -455,7 +539,7 @@ func (p *TimeTableDisjunctive) sweepDisjunctivePairs(
 	ctx *engine.PropagationContext,
 	ubCap, maxPushedDem int64,
 	mirror bool,
-) bool {
+) (ok, changed bool) {
 	shared := p.hasSharedStarts
 	pushing := p.pushing
 	pushed := p.pushed
@@ -492,11 +576,12 @@ func (p *TimeTableDisjunctive) sweepDisjunctivePairs(
 				continue
 			}
 			if !p.postDisjunctivePush(ctx, i, j, moiA, moiB, pushBound, cand.extOnly, ubCap, mirror) {
-				return false
+				return false, changed
 			}
+			changed = true
 		}
 	}
-	return true
+	return true, changed
 }
 
 func (p *TimeTableDisjunctive) postDisjunctivePush(
@@ -507,6 +592,9 @@ func (p *TimeTableDisjunctive) postDisjunctivePush(
 	ubCap int64,
 	mirror bool,
 ) bool {
+	if p.scpDirty {
+		p.ensureMirroredSCP()
+	}
 	reason := p.buildPushReason(i, j, moiA, moiB, extOnly, ubCap, mirror)
 	if !p.post(ctx, p.wStartGE(j, pushBound, mirror), reason) {
 		return false
@@ -517,6 +605,32 @@ func (p *TimeTableDisjunctive) postDisjunctivePush(
 		p.wEst[j] = int64(ctx.LowerBound(p.tasks[j].Start))
 	}
 	return true
+}
+
+// ensureMirroredSCP rebuilds p.scp in ascending mirrored MP-start order from
+// the frozen working snapshot before mirrored explanation construction.
+func (p *TimeTableDisjunctive) ensureMirroredSCP() {
+	scp := p.scp[:0]
+	for i := range p.tasks {
+		if p.wHasMP[i] {
+			scp = append(scp, taskTime{time: p.wLst[i], task: int32(i)})
+		}
+	}
+	incrementalSortAsc(scp)
+	p.scp = scp
+	p.scpDirty = false
+}
+
+// reverseProfile reflects a sentinel-framed profile in place across time 0 so
+// each half-open segment [t0, t1) of height h becomes [-t1, -t0) of height h.
+func reverseProfile(prof []profileSeg) {
+	endIdx := len(prof) - 2
+	for l, r := 1, endIdx; l <= r; l, r = l+1, r-1 {
+		prof[l].start, prof[r].start = -prof[r].start, -prof[l].start
+	}
+	for l, r := 1, endIdx-1; l < r; l, r = l+1, r-1 {
+		prof[l].height, prof[r].height = prof[r].height, prof[l].height
+	}
 }
 
 // buildProfile merges sorted p.scp and p.ecp into sentinel-framed p.profile,

@@ -483,6 +483,58 @@ func TestTimeTableDisjunctiveLargeCoverSortFallback(t *testing.T) {
 	}
 }
 
+func TestTimeTableDisjunctiveMinGapAndFixedTaskSkip(t *testing.T) {
+	// cap=7, profile height=2 at t=2 and t=5 (minCons=2).
+	// Pushing task i has dem=3 => minGap = 7-3-2 = 2.
+	// Fixed tasks keep freeDur=0; light task (dem=2 <= minGap) is excluded
+	// from pushed even though it spans moi=[2,5]; heavy task (dem=3) is kept.
+	s := engine.NewSolver()
+	pA := s.NewIntVar(2, 2)
+	pB := s.NewIntVar(5, 5)
+	ti := s.NewIntVar(0, 5)     // idx 2: dur=3, dem=3, moi=[2, 5]
+	tLight := s.NewIntVar(1, 6) // idx 3: dur=5, dem=2 <= minGap(2)
+	tHeavy := s.NewIntVar(1, 6) // idx 4: dur=5, dem=3 > minGap(2)
+	prop := NewTimeTableDisjunctive([]Task{
+		{Start: pA, Duration: 1, Demand: engine.ConstVar(2)},
+		{Start: pB, Duration: 1, Demand: engine.ConstVar(2)},
+		{Start: ti, Duration: 3, Demand: engine.ConstVar(3)},
+		{Start: tLight, Duration: 5, Demand: engine.ConstVar(2)},
+		{Start: tHeavy, Duration: 5, Demand: engine.ConstVar(3)},
+	}, engine.ConstVar(7))
+	ttdrTestAttachVerifier(t, prop)
+	origCheck := prop.debug.checkPost
+	sawPush := false
+	prop.debug.checkPost = func(p *TimeTableDisjunctive, ctx *engine.PropagationContext, pred engine.Predicate, reason []engine.Predicate) {
+		origCheck(p, ctx, pred, reason)
+		if !pred.IsTrueConst() && pred.Domain() == tHeavy.ID && pred.Kind() == engine.PredGE && pred.Value() == 3 {
+			sawPush = true
+			if p.freeDur[0] != 0 || p.freeDur[1] != 0 {
+				t.Fatalf("expected fixed profile tasks to keep freeDur=0, got %d, %d", p.freeDur[0], p.freeDur[1])
+			}
+			for _, j := range p.pushed {
+				if j == 0 || j == 1 || j == 3 {
+					t.Fatalf("unexpected task %d in pushed buffer %v (minGap should exclude fixed and dem<=2 tasks)", j, p.pushed)
+				}
+			}
+			if !slices.Contains(p.pushed, int32(4)) {
+				t.Fatalf("expected heavy task 4 in pushed buffer %v", p.pushed)
+			}
+		}
+	}
+	if err := s.AddPropagator(prop); err != nil {
+		t.Fatal(err)
+	}
+	if !sawPush {
+		t.Fatal("expected root push [tHeavy >= 3]")
+	}
+	if st, _ := s.SolveWithAssumptions([]engine.Predicate{tHeavy.LE(2)}); st != engine.Unsatisfiable {
+		t.Fatalf("tHeavy<=2 status=%v, want Unsatisfiable", st)
+	}
+	if s.Statistics().Decisions != 0 {
+		t.Fatalf("decisions=%d, want 0", s.Statistics().Decisions)
+	}
+}
+
 func TestTimeTableDisjunctiveMirroredProfileReuse(t *testing.T) {
 	t.Run("backward pass reuses unmirrored profile without version bump on zero-push forward pass", func(t *testing.T) {
 		// Profile covers t=2 (h=2), zero gap on [3, 5), and t=5 (h=2).

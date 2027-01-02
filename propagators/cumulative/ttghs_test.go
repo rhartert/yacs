@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/rhartert/yacs/engine"
 	"github.com/rhartert/yacs/propagators"
@@ -1597,4 +1598,10 @@ func TestTimeTableGHSMandatoryDemandFiltering(t *testing.T) {
 			t.Fatalf("expected Satisfiable with s0==2 and d1==2, got %v", st)
 		}
 	})
+}
+
+func TestTimeTableGHSTaskStateSize(t *testing.T) {
+	if got := unsafe.Sizeof(taskState{}); got != 64 {
+		t.Fatalf("unsafe.Sizeof(taskState{}) = %d, want 64", got)
+	}
 }

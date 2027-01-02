@@ -374,8 +374,11 @@ func TestTimeTableDisjunctiveLargeCoverSortFallback(t *testing.T) {
 	ttdrTestAttachVerifier(t, prop)
 	origCheck := prop.debug.checkPost
 	prop.debug.checkPost = func(p *TimeTableDisjunctive, ctx *engine.PropagationContext, pred engine.Predicate, reason []engine.Predicate) {
-		if len(p.coverAll) > 32 {
-			sawLargeCover = true
+		for sIdx, stamp := range p.prof.coverCacheStamp {
+			if stamp == p.prof.coverCacheGen && p.prof.coverCacheLen[sIdx] > 32 {
+				sawLargeCover = true
+				break
+			}
 		}
 		origCheck(p, ctx, pred, reason)
 		if !pred.IsTrueConst() && pred.Domain() == tj.ID && pred.Kind() == engine.PredGE && pred.Value() == 11 {
@@ -464,7 +467,7 @@ func TestTimeTableDisjunctiveLargeCoverSortFallback(t *testing.T) {
 	sawOverloadLargeCover := false
 	origConflict := ovProp.debug.checkConflict
 	ovProp.debug.checkConflict = func(p *TimeTableDisjunctive, ctx *engine.PropagationContext, reason []engine.Predicate) {
-		if len(p.coverAll) > 32 {
+		if len(p.prof.coverBuf) > 32 {
 			sawOverloadLargeCover = true
 		}
 		origConflict(p, ctx, reason)
@@ -481,101 +484,13 @@ func TestTimeTableDisjunctiveLargeCoverSortFallback(t *testing.T) {
 }
 
 func TestTimeTableDisjunctiveMirroredProfileReuse(t *testing.T) {
-	t.Run("reverseProfile reflects segments and interior zero gaps in place", func(t *testing.T) {
-		cases := []struct {
-			name string
-			in   []profileSeg
-			want []profileSeg
-		}{
-			{
-				name: "single segment",
-				in: []profileSeg{
-					{start: math.MinInt64, height: 0},
-					{start: 2, height: 3},
-					{start: 5, height: 0},
-					{start: math.MaxInt64, height: 0},
-				},
-				want: []profileSeg{
-					{start: math.MinInt64, height: 0},
-					{start: -5, height: 3},
-					{start: -2, height: 0},
-					{start: math.MaxInt64, height: 0},
-				},
-			},
-			{
-				name: "two adjacent segments (odd endIdx)",
-				in: []profileSeg{
-					{start: math.MinInt64, height: 0},
-					{start: 2, height: 2},
-					{start: 4, height: 5},
-					{start: 7, height: 0},
-					{start: math.MaxInt64, height: 0},
-				},
-				want: []profileSeg{
-					{start: math.MinInt64, height: 0},
-					{start: -7, height: 5},
-					{start: -4, height: 2},
-					{start: -2, height: 0},
-					{start: math.MaxInt64, height: 0},
-				},
-			},
-			{
-				name: "adjacent segments",
-				in: []profileSeg{
-					{start: math.MinInt64, height: 0},
-					{start: 2, height: 2},
-					{start: 4, height: 5},
-					{start: 5, height: 3},
-					{start: 7, height: 0},
-					{start: math.MaxInt64, height: 0},
-				},
-				want: []profileSeg{
-					{start: math.MinInt64, height: 0},
-					{start: -7, height: 3},
-					{start: -5, height: 5},
-					{start: -4, height: 2},
-					{start: -2, height: 0},
-					{start: math.MaxInt64, height: 0},
-				},
-			},
-			{
-				name: "interior zero gap",
-				in: []profileSeg{
-					{start: math.MinInt64, height: 0},
-					{start: 2, height: 2},
-					{start: 4, height: 0},
-					{start: 6, height: 3},
-					{start: 7, height: 0},
-					{start: math.MaxInt64, height: 0},
-				},
-				want: []profileSeg{
-					{start: math.MinInt64, height: 0},
-					{start: -7, height: 3},
-					{start: -6, height: 0},
-					{start: -4, height: 2},
-					{start: -2, height: 0},
-					{start: math.MaxInt64, height: 0},
-				},
-			},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				got := slices.Clone(tc.in)
-				reverseProfile(got)
-				if !slices.Equal(got, tc.want) {
-					t.Fatalf("reverseProfile=%v, want %v", got, tc.want)
-				}
-			})
-		}
-	})
-
-	t.Run("mirrored push after zero-push forward pass lazily rebuilds scp", func(t *testing.T) {
+	t.Run("backward pass reuses unmirrored profile without version bump on zero-push forward pass", func(t *testing.T) {
 		// Profile covers t=2 (h=2), zero gap on [3, 5), and t=5 (h=2).
 		// Pushing task i has moi=[2, 5], freeDur=3, extOnly=true (minCons=2).
-		// Pushed task k sits on the mirrored side only (start in [-2, 2], dur=4):
+		// Pushed task k sits on the upper-bound side only (start in [-2, 2], dur=4):
 		// forward est_k=-2<=2, freeEct_k=2<=5 (zero forward pushes);
-		// mirrored wEst_k=-6<=-6, wFreeEct_k=-2>-3 (pushes k <= 1) with
-		// scpDirty cleared lazily by ensureMirroredSCP.
+		// backward lct_k=6>5, backFreeEst_k=2<=2 (pushes k <= 1) using the
+		// exact same unmirrored Profile without rebuilding or bumping version.
 		s := engine.NewSolver()
 		pA := s.NewIntVar(2, 2)
 		pB := s.NewIntVar(5, 5)
@@ -589,21 +504,26 @@ func TestTimeTableDisjunctiveMirroredProfileReuse(t *testing.T) {
 		}, engine.ConstVar(5))
 		ttdrTestAttachVerifier(t, prop)
 		origCheck := prop.debug.checkPost
-		sawMirroredPush := false
+		sawBackwardPush := false
+		var versionAtPush uint64
 		prop.debug.checkPost = func(p *TimeTableDisjunctive, ctx *engine.PropagationContext, pred engine.Predicate, reason []engine.Predicate) {
 			origCheck(p, ctx, pred, reason)
 			if !pred.IsTrueConst() && pred.Domain() == tk.ID && pred.Kind() == engine.PredLE && pred.Value() == 1 {
-				sawMirroredPush = true
-				if p.scpDirty {
-					t.Fatal("expected ensureMirroredSCP to clear scpDirty before mirrored push explanation")
+				sawBackwardPush = true
+				versionAtPush = p.prof.version
+				if p.prof.scpDirty {
+					t.Fatal("expected Profile cover lookup to keep scp synced before backward push explanation")
 				}
 			}
 		}
 		if err := s.AddPropagator(prop); err != nil {
 			t.Fatal(err)
 		}
-		if !sawMirroredPush {
-			t.Fatal("expected mirrored push [tk <= 1] via reused reversed profile")
+		if !sawBackwardPush {
+			t.Fatal("expected backward push [tk <= 1] via reused unmirrored profile")
+		}
+		if versionAtPush != 1 {
+			t.Fatalf("prof.version at backward push = %d, want 1 (single build, no rebuild)", versionAtPush)
 		}
 		if st, _ := s.SolveWithAssumptions([]engine.Predicate{tk.GE(2)}); st != engine.Unsatisfiable {
 			t.Fatalf("tk>=2 status=%v, want Unsatisfiable", st)
@@ -1469,7 +1389,7 @@ func ttdrTestVerifyReason(
 			t.Fatalf("unsound reason: predicate %s is not currently true (pred=%s conflict=%v)", r, pred, isConflict)
 		}
 	}
-	if !isConflict && len(reason) == 0 && pred == varGE64(p.capacity, 0) {
+	if !isConflict && len(reason) == 0 && pred == varGE64(p.prof.capacity, 0) {
 		return
 	}
 
@@ -1486,19 +1406,19 @@ func ttdrTestVerifyReason(
 		}
 	}
 
-	_, ubCap := ttdrTestRelaxedBounds(domLB, domUB, ctx, p.capacity)
+	_, ubCap := ttdrTestRelaxedBounds(domLB, domUB, ctx, p.prof.capacity)
 	if ubCap < 0 {
 		return
 	}
 
-	for _, task := range p.tasks {
+	for _, task := range p.prof.tasks {
 		demLB, _ := ttdrTestRelaxedBounds(domLB, domUB, ctx, task.Demand)
 		if demLB > ubCap {
 			return
 		}
 	}
 
-	if _, maxH := ttdrTestBuildProfileExcluding(p.tasks, domLB, domUB, ctx, -1, -1); maxH > ubCap {
+	if _, maxH := ttdrTestBuildProfileExcluding(p.prof.tasks, domLB, domUB, ctx, -1, -1); maxH > ubCap {
 		return
 	}
 
@@ -1507,7 +1427,7 @@ func ttdrTestVerifyReason(
 	// placements of j ([lstR_j, ectR_j)) cannot accommodate ANY valid placement
 	// s_i in [estR_i, lstR_i] of task i given the relaxed MP profile of k != i, j.
 	if !isConflict {
-		for j, tj := range p.tasks {
+		for j, tj := range p.prof.tasks {
 			if tj.Start.IsConst() || tj.Start.ID != pred.Domain() {
 				continue
 			}
@@ -1521,7 +1441,7 @@ func ttdrTestVerifyReason(
 			if jMPLo >= jMPHi {
 				continue
 			}
-			for i, ti := range p.tasks {
+			for i, ti := range p.prof.tasks {
 				if i == j {
 					continue
 				}
@@ -1529,7 +1449,7 @@ func ttdrTestVerifyReason(
 				if demI <= 0 {
 					continue
 				}
-				segs, _ := ttdrTestBuildProfileExcluding(p.tasks, domLB, domUB, ctx, i, j)
+				segs, _ := ttdrTestBuildProfileExcluding(p.prof.tasks, domLB, domUB, ctx, i, j)
 				estI, lstI := ttdrTestRelaxedBounds(domLB, domUB, ctx, ti.Start)
 				durI := int64(ti.Duration)
 				// Task i must overlap [jMPLo, jMPHi) at some t where segs <= maxAllowed.

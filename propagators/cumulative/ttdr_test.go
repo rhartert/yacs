@@ -480,6 +480,140 @@ func TestTimeTableDisjunctiveLargeCoverSortFallback(t *testing.T) {
 	}
 }
 
+func TestTimeTableDisjunctiveMirroredProfileReuse(t *testing.T) {
+	t.Run("reverseProfile reflects segments and interior zero gaps in place", func(t *testing.T) {
+		cases := []struct {
+			name string
+			in   []profileSeg
+			want []profileSeg
+		}{
+			{
+				name: "single segment",
+				in: []profileSeg{
+					{start: math.MinInt64, height: 0},
+					{start: 2, height: 3},
+					{start: 5, height: 0},
+					{start: math.MaxInt64, height: 0},
+				},
+				want: []profileSeg{
+					{start: math.MinInt64, height: 0},
+					{start: -5, height: 3},
+					{start: -2, height: 0},
+					{start: math.MaxInt64, height: 0},
+				},
+			},
+			{
+				name: "two adjacent segments (odd endIdx)",
+				in: []profileSeg{
+					{start: math.MinInt64, height: 0},
+					{start: 2, height: 2},
+					{start: 4, height: 5},
+					{start: 7, height: 0},
+					{start: math.MaxInt64, height: 0},
+				},
+				want: []profileSeg{
+					{start: math.MinInt64, height: 0},
+					{start: -7, height: 5},
+					{start: -4, height: 2},
+					{start: -2, height: 0},
+					{start: math.MaxInt64, height: 0},
+				},
+			},
+			{
+				name: "adjacent segments",
+				in: []profileSeg{
+					{start: math.MinInt64, height: 0},
+					{start: 2, height: 2},
+					{start: 4, height: 5},
+					{start: 5, height: 3},
+					{start: 7, height: 0},
+					{start: math.MaxInt64, height: 0},
+				},
+				want: []profileSeg{
+					{start: math.MinInt64, height: 0},
+					{start: -7, height: 3},
+					{start: -5, height: 5},
+					{start: -4, height: 2},
+					{start: -2, height: 0},
+					{start: math.MaxInt64, height: 0},
+				},
+			},
+			{
+				name: "interior zero gap",
+				in: []profileSeg{
+					{start: math.MinInt64, height: 0},
+					{start: 2, height: 2},
+					{start: 4, height: 0},
+					{start: 6, height: 3},
+					{start: 7, height: 0},
+					{start: math.MaxInt64, height: 0},
+				},
+				want: []profileSeg{
+					{start: math.MinInt64, height: 0},
+					{start: -7, height: 3},
+					{start: -6, height: 0},
+					{start: -4, height: 2},
+					{start: -2, height: 0},
+					{start: math.MaxInt64, height: 0},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := slices.Clone(tc.in)
+				reverseProfile(got)
+				if !slices.Equal(got, tc.want) {
+					t.Fatalf("reverseProfile=%v, want %v", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("mirrored push after zero-push forward pass lazily rebuilds scp", func(t *testing.T) {
+		// Profile covers t=2 (h=2), zero gap on [3, 5), and t=5 (h=2).
+		// Pushing task i has moi=[2, 5], freeDur=3, extOnly=true (minCons=2).
+		// Pushed task k sits on the mirrored side only (start in [-2, 2], dur=4):
+		// forward est_k=-2<=2, freeEct_k=2<=5 (zero forward pushes);
+		// mirrored wEst_k=-6<=-6, wFreeEct_k=-2>-3 (pushes k <= 1) with
+		// scpDirty cleared lazily by ensureMirroredSCP.
+		s := engine.NewSolver()
+		pA := s.NewIntVar(2, 2)
+		pB := s.NewIntVar(5, 5)
+		ti := s.NewIntVar(0, 5)
+		tk := s.NewIntVar(-2, 2)
+		prop := NewTimeTableDisjunctive([]Task{
+			{Start: pA, Duration: 1, Demand: engine.ConstVar(2)},
+			{Start: pB, Duration: 1, Demand: engine.ConstVar(2)},
+			{Start: ti, Duration: 3, Demand: engine.ConstVar(2)},
+			{Start: tk, Duration: 4, Demand: engine.ConstVar(2)},
+		}, engine.ConstVar(5))
+		ttdrTestAttachVerifier(t, prop)
+		origCheck := prop.debug.checkPost
+		sawMirroredPush := false
+		prop.debug.checkPost = func(p *TimeTableDisjunctive, ctx *engine.PropagationContext, pred engine.Predicate, reason []engine.Predicate) {
+			origCheck(p, ctx, pred, reason)
+			if !pred.IsTrueConst() && pred.Domain() == tk.ID && pred.Kind() == engine.PredLE && pred.Value() == 1 {
+				sawMirroredPush = true
+				if p.scpDirty {
+					t.Fatal("expected ensureMirroredSCP to clear scpDirty before mirrored push explanation")
+				}
+			}
+		}
+		if err := s.AddPropagator(prop); err != nil {
+			t.Fatal(err)
+		}
+		if !sawMirroredPush {
+			t.Fatal("expected mirrored push [tk <= 1] via reused reversed profile")
+		}
+		if st, _ := s.SolveWithAssumptions([]engine.Predicate{tk.GE(2)}); st != engine.Unsatisfiable {
+			t.Fatalf("tk>=2 status=%v, want Unsatisfiable", st)
+		}
+		if s.Statistics().Decisions != 0 {
+			t.Fatalf("decisions=%d, want 0", s.Statistics().Decisions)
+		}
+	})
+}
+
 func TestTimeTableDisjunctiveNearMaxInt32Boundaries(t *testing.T) {
 	const m = int32(math.MaxInt32)
 

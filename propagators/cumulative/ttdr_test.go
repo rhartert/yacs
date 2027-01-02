@@ -1552,6 +1552,10 @@ func BenchmarkTimeTableDisjunctive(b *testing.B) {
 				ran = true
 				b.ResetTimer()
 				for b.Loop() {
+					// Invalidate the clean trail skip so each iteration measures
+					// a fresh wakeup rather than Profile.prepare's skip fast path.
+					prop.cursor.lastTrailLen = -1
+					prop.prof.invalidateClean()
 					if !prop.Propagate(ctx) {
 						b.Fatal("unexpected conflict during benchmark")
 					}
